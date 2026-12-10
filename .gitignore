@@ -1,0 +1,11 @@
+.DS_Store
+# build output
+build/
+.pio/
+__pycache__/
+*.pyc
+.venv/
+node_modules/
+# secrets (Wi-Fi credentials, API keys)
+.env
+secrets.h
