@@ -36,13 +36,16 @@
 
 #define TRIM_SETTLE_LOOPS  200  // 0.5 s for the attitude estimate to settle after the gyro calibration
 #define TRIM_SAMPLE_LOOPS  400  // then average 1 s
-#define TRIM_MAX_DEG       8.0f // more than this is not a trim error: the surface is not flat
+#define TRIM_MAX_DEG       3.0f // more than this is not a trim error: the surface is not flat. Real trim is
+                                // -0.5..-0.9 deg; flight 7 accepted -4.6 and flew tilted into a shelf
+#define AHRS_SETTLE_GAIN   1.0f // Madgwick beta while settling: a 30 deg error is gone in ~0.2 s
+#define AHRS_NORMAL_GAIN   0.1f // stock beta (MadgwickAHRS.h betaDef)
 
 void motor_stop(void);
 extern uint16_t OffsetCounter;
 
 static volatile uint8_t Request  = REQ_NONE;
-static volatile float P_alt      = 0.30f;
+static volatile float P_alt      = 0.40f;
 static volatile float P_hover    = 5.0f;
 static uint32_t Flight_start_ms  = 0;
 static uint8_t Last_mode         = 255;
@@ -130,7 +133,11 @@ static void start_calibration(void) {
 // Runs every loop: after the gyro calibration, samples the level trim while parked, then takes off
 static void calibration_update(void) {
     if (Trim_count < 0 || Mode != PARKING_MODE) return;
+    // Let the attitude estimate snap to the accelerometer while settling: at the normal gain a guess left over
+    // from being carried converges only a few deg/s and failed the tilt check while sitting still (32, then 14 deg).
+    if (Trim_count == 0) ahrs_set_gain(AHRS_SETTLE_GAIN);
     Trim_count++;
+    if (Trim_count == TRIM_SETTLE_LOOPS) ahrs_set_gain(AHRS_NORMAL_GAIN);
     if (Trim_count <= TRIM_SETTLE_LOOPS) return;
     Trim_roll_sum += Roll_angle;
     Trim_pitch_sum += Pitch_angle;

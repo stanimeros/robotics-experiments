@@ -101,6 +101,7 @@ float sensor_read(void);
 void sensor_reset_offset(void);
 void sensor_calc_offset_avarage(void);
 void ahrs_reset(void);
+void ahrs_set_gain(float beta);  // changes the gain now, keeps the current attitude
 uint8_t scan_i2c(void);
 
 #endif

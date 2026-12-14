@@ -1027,6 +1027,12 @@ void angle_control(void) {
         reset_angle_control();
     } else {
         // Altitude Control PID
+        // Still on the ground during the takeoff thrust ramp: keep the height loops empty. Otherwise they
+        // pile up "too low" for ~2 s and the hop shoots to twice its height (black box flights 6-8: 0.4 -> 0.85 m).
+        if (Auto_takeoff_counter < 1000 && Altitude2 < 0.10f) {
+            alt_pid.reset();
+            z_dot_pid.reset();
+        }
         alt_err = Alt_ref - Altitude2;
         if (Alt_flag >= 1) Z_dot_ref = alt_pid.update(alt_err, Interval_time);
 

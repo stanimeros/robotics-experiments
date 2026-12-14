@@ -42,6 +42,7 @@ public:
     Madgwick(void);
     void reset(void);
     void set_beta(float beta) { betaDef = beta;}
+    void set_gain(float b) { beta = b; }  // takes effect now, unlike set_beta (applied on reset)
     void begin(float sampleFrequency) { invSampleFreq = 1.0f / sampleFrequency; }
     void update(float gx, float gy, float gz, float ax, float ay, float az, float mx, float my, float mz);
     void updateIMU(float gx, float gy, float gz, float ax, float ay, float az);

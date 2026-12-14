@@ -128,6 +128,10 @@ void ahrs_reset(void) {
     Drone_ahrs.reset();
 }
 
+void ahrs_set_gain(float beta) {
+    Drone_ahrs.set_gain(beta);
+}
+
 void sensor_init() {
     // beep_init();
 
