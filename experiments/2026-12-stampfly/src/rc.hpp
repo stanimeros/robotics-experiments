@@ -75,7 +75,7 @@ void link_log(char level, const char* fmt, ...);
 
 // Flip a sign if the drone moves the wrong way on the first tethered test
 #define STICK_ROLL_SIGN  1.0f
-#define STICK_PITCH_SIGN 1.0f  // level: 'I' info, 'W' warning, 'E' error
+#define STICK_PITCH_SIGN -1.0f  // flipped 2026-12-14: forward stick flew it backwards
 
 extern volatile float Stick[16];
 extern volatile uint8_t Rc_err_flag;

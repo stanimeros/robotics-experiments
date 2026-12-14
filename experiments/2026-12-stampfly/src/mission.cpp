@@ -24,7 +24,6 @@
 
 #define CLIMB_MS           3000
 #define TILT_KILL_DEG      60.0f
-#define TILT_TAKEOFF_DEG   10.0f
 #define CEILING_M          1.2f
 #define MIN_TAKEOFF_VOLT   3.7f
 #define ALT_REF_CAP        1.0f
@@ -201,8 +200,8 @@ void mission_update(void) {
             link_log('W', "takeoff refused: no heartbeat");
         else if (Voltage < MIN_TAKEOFF_VOLT)
             link_log('W', "takeoff refused: battery %.2f V", (float)Voltage);
-        else if (tilt_deg() > TILT_TAKEOFF_DEG)
-            link_log('W', "takeoff refused: not level (%.0f deg)", tilt_deg());
+        // No tilt check here: a bad gyro offset makes the estimate drift, and the calibration below
+        // is what fixes it. calibration_update() refuses takeoff if it is really tilted (TRIM_MAX_DEG).
         else if (Takeoff_pending || Trim_count >= 0)
             link_log('W', "takeoff refused: already calibrating");
         else {
