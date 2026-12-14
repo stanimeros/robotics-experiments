@@ -1,4 +1,4 @@
-// Controller for the M5Stamp Fly: status, altitude, battery, drag pad + up/down, hop / land / kill.
+// Controller for drones: status, altitude, battery, drag pad + up/down, hop / land / kill.
 import 'package:material_ui/material_ui.dart';
 
 import '../core/robolink_device.dart';
@@ -6,8 +6,8 @@ import '../ui/theme.dart';
 import '../ui/widgets.dart';
 import 'common.dart';
 
-class StampFlyView extends StatelessWidget {
-  const StampFlyView({super.key, required this.device});
+class DroneView extends StatelessWidget {
+  const DroneView({super.key, required this.device});
   final RoboLinkDevice device;
 
   @override
@@ -97,14 +97,13 @@ class StampFlyView extends StatelessWidget {
                 onPressed: flying ? () => d.control('land') : null,
               ),
             ),
-            const SizedBox(width: 12),
-            HoldButton(
-              label: 'Kill',
-              color: Hud.red,
-              size: 100,
-              onConfirmed: d.state == LinkState.connected ? () => d.control('kill') : null,
-            ),
           ],
+        ),
+        const SizedBox(height: 12),
+        HoldButton(
+          label: 'Kill',
+          color: Hud.red,
+          onConfirmed: d.state == LinkState.connected ? () => d.control('kill') : null,
         ),
       ],
     );

@@ -4,10 +4,10 @@ import 'package:material_ui/material_ui.dart';
 
 import '../core/robolink_device.dart';
 import '../ui/theme.dart';
-import 'stampfly_view.dart';
+import 'drone_view.dart';
 
 final Map<String, Widget Function(RoboLinkDevice)> deviceViews = {
-  'stampfly': (d) => StampFlyView(device: d),
+  'stampfly': (d) => DroneView(device: d), // another drone with the same telemetry = another line here
 };
 
 Widget buildDeviceView(RoboLinkDevice device) {

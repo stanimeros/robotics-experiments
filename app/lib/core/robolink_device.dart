@@ -1,5 +1,5 @@
 // A RoboLink device as the UI sees it: state, manifest, live telemetry, events, controls.
-// BleDevice talks to real hardware; SimulatedStampFly (sim_stampfly.dart) fakes one for UI testing.
+// BleDevice talks to real hardware; SimulatedDrone (sim_drone.dart) fakes one for UI testing.
 import 'dart:async';
 import 'dart:convert';
 

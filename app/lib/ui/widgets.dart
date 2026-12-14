@@ -1,5 +1,4 @@
 // Shared HUD widgets: background grid, panels, buttons, readouts.
-import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -187,7 +186,7 @@ class _GlowButtonState extends State<GlowButton> {
   }
 }
 
-/// Round button that fires only after being held for [hold]. A ring fills while holding.
+/// Full-width button that fires only after being held for [hold]. A fill sweeps across while holding.
 class HoldButton extends StatefulWidget {
   const HoldButton({
     super.key,
@@ -195,13 +194,13 @@ class HoldButton extends StatefulWidget {
     required this.color,
     required this.onConfirmed,
     this.hold = const Duration(milliseconds: 500),
-    this.size = 112,
+    this.height = 64,
   });
   final String label;
   final Color color;
   final VoidCallback? onConfirmed;
   final Duration hold;
-  final double size;
+  final double height;
 
   @override
   State<HoldButton> createState() => _HoldButtonState();
@@ -238,67 +237,43 @@ class _HoldButtonState extends State<HoldButton> with SingleTickerProviderStateM
       onTapCancel: () => _c.reverse(),
       child: AnimatedBuilder(
         animation: _c,
-        builder: (context, _) => CustomPaint(
-          painter: _RingPainter(_c.value, c),
-          child: SizedBox.square(
-            dimension: widget.size,
-            child: Center(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(Icons.power_settings_new, color: c, size: 30),
-                  const SizedBox(height: 4),
-                  Text(widget.label.toUpperCase(), style: Hud.label(c).copyWith(fontSize: 13)),
-                  Text('HOLD', style: Hud.label(c.withValues(alpha: 0.6)).copyWith(fontSize: 9)),
-                ],
-              ),
+        builder: (context, _) {
+          final p = _c.value;
+          return Container(
+            height: widget.height,
+            clipBehavior: Clip.antiAlias,
+            decoration: BoxDecoration(
+              color: c.withValues(alpha: 0.1),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: c.withValues(alpha: enabled ? 0.9 : 0.3), width: 1.4),
+              boxShadow: enabled ? [BoxShadow(color: c.withValues(alpha: 0.25 + 0.4 * p), blurRadius: 18 + 12 * p)] : null,
             ),
-          ),
-        ),
+            child: Stack(
+              children: [
+                FractionallySizedBox(
+                  widthFactor: p,
+                  heightFactor: 1,
+                  child: ColoredBox(color: c.withValues(alpha: 0.35)),
+                ),
+                Center(
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.power_settings_new, color: c, size: 20),
+                      const SizedBox(width: 8),
+                      Text(widget.label.toUpperCase(), style: Hud.label(c).copyWith(fontSize: 15, letterSpacing: 3)),
+                      const SizedBox(width: 10),
+                      Text('HOLD', style: Hud.label(c.withValues(alpha: 0.6)).copyWith(fontSize: 10)),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          );
+        },
       ),
     );
   }
-}
-
-class _RingPainter extends CustomPainter {
-  _RingPainter(this.progress, this.color);
-  final double progress;
-  final Color color;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final center = size.center(Offset.zero);
-    final r = size.shortestSide / 2 - 4;
-    canvas.drawCircle(
-      center,
-      r,
-      Paint()
-        ..color = color.withValues(alpha: 0.08 + 0.25 * progress)
-        ..maskFilter = MaskFilter.blur(BlurStyle.normal, 6 + 14 * progress),
-    );
-    canvas.drawCircle(
-      center,
-      r,
-      Paint()
-        ..color = color.withValues(alpha: 0.35)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.5,
-    );
-    canvas.drawArc(
-      Rect.fromCircle(center: center, radius: r),
-      -math.pi / 2,
-      2 * math.pi * progress,
-      false,
-      Paint()
-        ..color = color
-        ..style = PaintingStyle.stroke
-        ..strokeCap = StrokeCap.round
-        ..strokeWidth = 5,
-    );
-  }
-
-  @override
-  bool shouldRepaint(covariant _RingPainter old) => old.progress != progress || old.color != color;
 }
 
 /// Small pill with a pulsing dot.
@@ -504,4 +479,116 @@ class _PressButtonState extends State<PressButton> {
       ),
     );
   }
+}
+
+/// Radar sweep with a caption. Used while scanning and while connecting.
+class RadarLoader extends StatefulWidget {
+  const RadarLoader({super.key, required this.label, this.color = Hud.cyan, this.size = 140});
+  final String label;
+  final Color color;
+  final double size;
+
+  @override
+  State<RadarLoader> createState() => _RadarLoaderState();
+}
+
+class _RadarLoaderState extends State<RadarLoader> with SingleTickerProviderStateMixin {
+  late final AnimationController _c = AnimationController(vsync: this, duration: const Duration(milliseconds: 1800))
+    ..repeat();
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        RepaintBoundary(
+          child: CustomPaint(
+            size: Size.square(widget.size),
+            painter: _RadarPainter(_c, widget.color),
+          ),
+        ),
+        const SizedBox(height: 20),
+        FadeTransition(
+          opacity: Tween(begin: 0.4, end: 1.0).animate(CurvedAnimation(parent: _c, curve: const _Pulse())),
+          child: Text(widget.label, style: Hud.label(widget.color).copyWith(letterSpacing: 3)),
+        ),
+      ],
+    );
+  }
+}
+
+/// 0 → 1 → 0 over one cycle.
+class _Pulse extends Curve {
+  const _Pulse();
+  @override
+  double transformInternal(double t) => 1 - (2 * t - 1).abs();
+}
+
+class _RadarPainter extends CustomPainter {
+  _RadarPainter(this.anim, this.color) : super(repaint: anim);
+  final Animation<double> anim;
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final c = size.center(Offset.zero);
+    final r = size.shortestSide / 2;
+    final t = anim.value;
+    final stroke = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1;
+
+    // Static rings and crosshair
+    for (final f in [1.0, 0.66, 0.33]) {
+      canvas.drawCircle(c, r * f, stroke..color = color.withValues(alpha: 0.18));
+    }
+    canvas.drawLine(c.translate(-r, 0), c.translate(r, 0), stroke..color = color.withValues(alpha: 0.12));
+    canvas.drawLine(c.translate(0, -r), c.translate(0, r), stroke);
+
+    // Expanding ping
+    canvas.drawCircle(c, r * t, stroke..color = color.withValues(alpha: 0.5 * (1 - t))..strokeWidth = 2);
+
+    // Rotating sweep with a fading tail
+    final angle = 2 * 3.141592653589793 * t;
+    final rect = Rect.fromCircle(center: c, radius: r);
+    canvas.drawCircle(
+      c,
+      r,
+      Paint()
+        ..shader = SweepGradient(
+          colors: [color.withValues(alpha: 0), color.withValues(alpha: 0.35)],
+          stops: const [0.75, 1.0],
+          transform: GradientRotation(angle - 3.141592653589793 / 2),
+        ).createShader(rect),
+    );
+    final tip = c + Offset.fromDirection(angle - 3.141592653589793 / 2, r);
+    canvas.drawLine(c, tip, Paint()..color = color..strokeWidth = 2..strokeCap = StrokeCap.round);
+    canvas.drawCircle(c, 3, Paint()..color = color);
+  }
+
+  @override
+  bool shouldRepaint(covariant _RadarPainter old) => old.color != color;
+}
+
+/// Page route that fades in with a slight zoom, in keeping with the HUD look.
+class HudRoute<T> extends PageRouteBuilder<T> {
+  HudRoute({required WidgetBuilder builder})
+      : super(
+          transitionDuration: const Duration(milliseconds: 350),
+          reverseTransitionDuration: const Duration(milliseconds: 250),
+          pageBuilder: (context, _, _) => builder(context),
+          transitionsBuilder: (context, anim, _, child) {
+            final a = CurvedAnimation(parent: anim, curve: Curves.easeOutCubic, reverseCurve: Curves.easeInCubic);
+            return FadeTransition(
+              opacity: a,
+              child: ScaleTransition(scale: Tween(begin: 0.96, end: 1.0).animate(a), child: child),
+            );
+          },
+        );
 }

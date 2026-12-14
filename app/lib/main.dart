@@ -7,7 +7,7 @@ import 'package:universal_ble/universal_ble.dart';
 import 'core/mac_bridge.dart';
 import 'core/protocol.dart';
 import 'core/robolink_device.dart';
-import 'core/sim_stampfly.dart';
+import 'core/sim_drone.dart';
 import 'devices/registry.dart';
 import 'ui/theme.dart';
 import 'ui/widgets.dart';
@@ -99,7 +99,7 @@ class _ScanScreenState extends State<ScanScreen> {
   Future<void> _open(RoboLinkDevice Function() create) async {
     await UniversalBle.stopScan();
     if (!mounted) return;
-    await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => DeviceScreen(create: create)));
+    await Navigator.of(context).push(HudRoute<void>(builder: (_) => DeviceScreen(create: create)));
     _found.clear();
     _startScan();
   }
@@ -132,7 +132,11 @@ class _ScanScreenState extends State<ScanScreen> {
                 const SizedBox(height: 12),
                 Expanded(
                   child: devices.isEmpty
-                      ? Center(child: Text('NOTHING IN RANGE YET', style: Hud.label()))
+                      ? Center(
+                          child: _ble == AvailabilityState.poweredOn
+                              ? const RadarLoader(label: 'NOTHING IN RANGE YET')
+                              : const RadarLoader(label: 'WAITING FOR BLUETOOTH', color: Hud.amber),
+                        )
                       : ListView.separated(
                           itemCount: devices.length,
                           separatorBuilder: (_, _) => const SizedBox(height: 10),
@@ -146,7 +150,7 @@ class _ScanScreenState extends State<ScanScreen> {
                           },
                         ),
                 ),
-                _DeviceCard(name: 'Simulated StampFly', detail: 'SIM', color: Hud.violet, onTap: () => _open(SimulatedStampFly.new)),
+                _DeviceCard(name: 'Simulated Drone', detail: 'SIM', color: Hud.violet, onTap: () => _open(SimulatedDrone.new)),
               ],
             ),
           ),
@@ -227,14 +231,27 @@ class _DeviceScreenState extends State<DeviceScreen> {
                   _TopBar(title: _device.name.toUpperCase(), onBack: () => Navigator.of(context).pop()),
                   const SizedBox(height: 16),
                   Expanded(
-                    child: _device.manifest == null
-                        ? Center(
-                            child: Text(
-                              _device.state == LinkState.reconnecting ? 'RETRYING…' : 'CONNECTING…',
-                              style: Hud.label(Hud.cyan),
-                            ),
-                          )
-                        : buildDeviceView(_device),
+                    child: AnimatedSwitcher(
+                      duration: const Duration(milliseconds: 400),
+                      switchInCurve: Curves.easeOutCubic,
+                      switchOutCurve: Curves.easeInCubic,
+                      transitionBuilder: (child, anim) => FadeTransition(
+                        opacity: anim,
+                        child: SlideTransition(
+                          position: Tween(begin: const Offset(0, 0.03), end: Offset.zero).animate(anim),
+                          child: child,
+                        ),
+                      ),
+                      child: _device.manifest == null
+                          ? Center(
+                              key: const ValueKey('loading'),
+                              child: RadarLoader(
+                                label: _device.state == LinkState.reconnecting ? 'RETRYING…' : 'CONNECTING…',
+                                color: _device.state == LinkState.reconnecting ? Hud.amber : Hud.cyan,
+                              ),
+                            )
+                          : KeyedSubtree(key: const ValueKey('device'), child: buildDeviceView(_device)),
+                    ),
                   ),
                 ],
               ),

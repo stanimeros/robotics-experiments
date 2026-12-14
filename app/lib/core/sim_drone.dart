@@ -1,4 +1,4 @@
-// A fake StampFly for testing the UI without hardware (works in the iOS Simulator).
+// A fake drone for testing the UI without hardware (works in the iOS Simulator).
 // Mirrors the firmware's mission logic (experiments/2026-12-stampfly/src/mission.cpp):
 // CAL -> PARK; takeoff -> FLY, climb to 0.30 m, hover 5 s -> LAND -> PARK; kill -> PARK at once.
 // Any stick input turns the hop timer off (60 s limit instead); up/down moves the target height.
@@ -9,8 +9,8 @@ import 'dart:math' as math;
 import 'protocol.dart';
 import 'robolink_device.dart';
 
-class SimulatedStampFly extends RoboLinkDevice {
-  SimulatedStampFly() : super(name: 'SIM-StampFly');
+class SimulatedDrone extends RoboLinkDevice {
+  SimulatedDrone() : super(name: 'SIM-Drone');
 
   static const _climbS = 3.0, _hoverS = 5.0, _rate = 0.15, _manualMaxS = 60.0;
 
@@ -27,7 +27,7 @@ class SimulatedStampFly extends RoboLinkDevice {
   Future<void> connect() async {
     setState(LinkState.connecting);
     await Future<void>.delayed(const Duration(milliseconds: 600));
-    manifest = const Manifest(type: 'stampfly', name: 'StampFly (sim)', firmware: 'sim', heartbeatMs: 0, sticks: true);
+    manifest = const Manifest(type: 'stampfly', name: 'Drone (sim)', firmware: 'sim', heartbeatMs: 0, sticks: true);
     setState(LinkState.connected);
     appEvent('connected to simulator');
     _loop = Timer.periodic(const Duration(milliseconds: 100), (_) => _step(0.1));

@@ -1,6 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mission_control/core/protocol.dart';
-import 'package:mission_control/core/sim_stampfly.dart';
+import 'package:mission_control/core/sim_drone.dart';
 
 void main() {
   test('parses telemetry and events', () {
@@ -11,7 +11,7 @@ void main() {
   });
 
   testWidgets('simulated drone runs a full hop and obeys kill', (tester) async {
-    final sim = SimulatedStampFly();
+    final sim = SimulatedDrone();
     final connecting = sim.connect();
     await tester.pump(const Duration(seconds: 1));
     await connecting;
@@ -40,7 +40,7 @@ void main() {
   });
 
   testWidgets('sticks turn off the hop timer and move the target height', (tester) async {
-    final sim = SimulatedStampFly();
+    final sim = SimulatedDrone();
     final connecting = sim.connect();
     await tester.pump(const Duration(seconds: 1));
     await connecting;
