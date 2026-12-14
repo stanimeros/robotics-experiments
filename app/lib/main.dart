@@ -1,0 +1,246 @@
+import 'dart:async';
+
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:universal_ble/universal_ble.dart';
+
+import 'core/mac_bridge.dart';
+import 'core/protocol.dart';
+import 'core/robolink_device.dart';
+import 'core/sim_stampfly.dart';
+import 'devices/registry.dart';
+import 'ui/theme.dart';
+import 'ui/widgets.dart';
+
+void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
+  MacBridge.instance.start();
+  runApp(const MissionControlApp());
+}
+
+class MissionControlApp extends StatelessWidget {
+  const MissionControlApp({super.key});
+
+  @override
+  Widget build(BuildContext context) => MaterialApp(
+        title: 'Mission Control',
+        debugShowCheckedModeBanner: false,
+        theme: Hud.theme(),
+        home: const ScanScreen(),
+      );
+}
+
+/// Top bar shared by both screens: title on the left, Mac bridge status on the right.
+class _TopBar extends StatelessWidget {
+  const _TopBar({required this.title, this.onBack});
+  final String title;
+  final VoidCallback? onBack;
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: [
+        if (onBack != null)
+          IconButton(onPressed: onBack, icon: const Icon(Icons.chevron_left, color: Hud.cyan, size: 28)),
+        Expanded(child: Text(title, style: Hud.label(Hud.text).copyWith(fontSize: 14, letterSpacing: 3))),
+        ValueListenableBuilder(
+          valueListenable: MacBridge.instance.connectedTo,
+          builder: (context, mac, _) =>
+              StatusPill(label: mac != null ? 'Mac' : 'No Mac', color: mac != null ? Hud.violet : Hud.dim, pulse: mac != null),
+        ),
+      ],
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Scan
+
+class ScanScreen extends StatefulWidget {
+  const ScanScreen({super.key});
+
+  @override
+  State<ScanScreen> createState() => _ScanScreenState();
+}
+
+class _ScanScreenState extends State<ScanScreen> {
+  final Map<String, BleDevice> _found = {};
+  StreamSubscription<BleDevice>? _scanSub;
+  AvailabilityState _ble = AvailabilityState.unknown;
+  StreamSubscription<AvailabilityState>? _bleSub;
+
+  @override
+  void initState() {
+    super.initState();
+    _bleSub = UniversalBle.availabilityStream.listen((s) {
+      setState(() => _ble = s);
+      if (s == AvailabilityState.poweredOn) _startScan();
+    });
+    UniversalBle.getBluetoothAvailabilityState().then((s) {
+      if (!mounted) return;
+      setState(() => _ble = s);
+      if (s == AvailabilityState.poweredOn) _startScan();
+    });
+  }
+
+  Future<void> _startScan() async {
+    _scanSub ??= UniversalBle.scanStream.listen((d) {
+      if (mounted) setState(() => _found[d.deviceId] = d);
+    });
+    try {
+      await UniversalBle.startScan(scanFilter: ScanFilter(withServices: [RoboLinkUuids.service]));
+    } catch (e) {
+      debugPrint('scan failed: $e');
+    }
+  }
+
+  Future<void> _open(RoboLinkDevice Function() create) async {
+    await UniversalBle.stopScan();
+    if (!mounted) return;
+    await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => DeviceScreen(create: create)));
+    _found.clear();
+    _startScan();
+  }
+
+  @override
+  void dispose() {
+    _scanSub?.cancel();
+    _bleSub?.cancel();
+    UniversalBle.stopScan();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final devices = _found.values.toList()..sort((a, b) => (b.rssi ?? -999).compareTo(a.rssi ?? -999));
+    return Scaffold(
+      body: HudBackground(
+        child: SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const _TopBar(title: 'MISSION CONTROL'),
+                const SizedBox(height: 28),
+                Text(
+                  _ble == AvailabilityState.poweredOn ? 'SCANNING FOR DEVICES' : 'BLUETOOTH ${_ble.name.toUpperCase()}',
+                  style: Hud.label(_ble == AvailabilityState.poweredOn ? Hud.cyan : Hud.amber),
+                ),
+                const SizedBox(height: 12),
+                Expanded(
+                  child: devices.isEmpty
+                      ? Center(child: Text('NOTHING IN RANGE YET', style: Hud.label()))
+                      : ListView.separated(
+                          itemCount: devices.length,
+                          separatorBuilder: (_, _) => const SizedBox(height: 10),
+                          itemBuilder: (_, i) {
+                            final d = devices[i];
+                            return _DeviceCard(
+                              name: d.name ?? 'Unknown',
+                              detail: '${d.rssi ?? '—'} dBm',
+                              onTap: () => _open(() => BleRoboLinkDevice(id: d.deviceId, name: d.name ?? 'Device')),
+                            );
+                          },
+                        ),
+                ),
+                _DeviceCard(name: 'Simulated StampFly', detail: 'SIM', color: Hud.violet, onTap: () => _open(SimulatedStampFly.new)),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _DeviceCard extends StatelessWidget {
+  const _DeviceCard({required this.name, required this.detail, required this.onTap, this.color = Hud.cyan});
+  final String name;
+  final String detail;
+  final VoidCallback onTap;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onTap: onTap,
+      child: HudPanel(
+        accent: color,
+        child: Row(
+          children: [
+            Expanded(child: Text(name.toUpperCase(), style: Hud.value(size: 17))),
+            Text(detail, style: Hud.value(size: 13, color: Hud.dim)),
+            const SizedBox(width: 8),
+            Icon(Icons.chevron_right, color: color),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Device
+
+class DeviceScreen extends StatefulWidget {
+  const DeviceScreen({super.key, required this.create});
+  final RoboLinkDevice Function() create;
+
+  @override
+  State<DeviceScreen> createState() => _DeviceScreenState();
+}
+
+class _DeviceScreenState extends State<DeviceScreen> {
+  late final RoboLinkDevice _device = widget.create();
+  late final Timer _tick;
+
+  @override
+  void initState() {
+    super.initState();
+    _device.connect();
+    // Repaint once a second so "live" and the event ticker age out even without new data
+    _tick = Timer.periodic(const Duration(seconds: 1), (_) => setState(() {}));
+  }
+
+  @override
+  void dispose() {
+    _tick.cancel();
+    _device.close().whenComplete(_device.dispose);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: HudBackground(
+        child: SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+            child: ListenableBuilder(
+              listenable: _device,
+              builder: (context, _) => Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  _TopBar(title: _device.name.toUpperCase(), onBack: () => Navigator.of(context).pop()),
+                  const SizedBox(height: 16),
+                  Expanded(
+                    child: _device.manifest == null
+                        ? Center(
+                            child: Text(
+                              _device.state == LinkState.reconnecting ? 'RETRYING…' : 'CONNECTING…',
+                              style: Hud.label(Hud.cyan),
+                            ),
+                          )
+                        : buildDeviceView(_device),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

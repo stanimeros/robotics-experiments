@@ -1,0 +1,137 @@
+// Autonomous hop mission and failsafes. See mission.hpp.
+//
+// Hop: take off to P_alt, hold altitude, land by itself after CLIMB_MS + P_hover.
+// Failsafes, checked every loop (400 Hz):
+//   kill command or tilt > TILT_KILL_DEG     -> motors off immediately
+//   land command, link lost, hop finished,
+//   above CEILING_M, or battery low          -> automatic landing
+#include "mission.hpp"
+#include <Arduino.h>
+#include <math.h>
+#include "flight_control.hpp"
+#include "sensor.hpp"
+#include "rc.hpp"
+
+#define REQ_NONE    0
+#define REQ_TAKEOFF 1
+#define REQ_LAND    2
+#define REQ_KILL    3
+
+#define CLIMB_MS           3000
+#define TILT_KILL_DEG      60.0f
+#define TILT_TAKEOFF_DEG   10.0f
+#define CEILING_M          1.2f
+#define MIN_TAKEOFF_VOLT   3.7f
+
+void motor_stop(void);
+
+static volatile uint8_t Request  = REQ_NONE;
+static volatile float P_alt      = 0.30f;
+static volatile float P_hover    = 5.0f;
+static uint32_t Flight_start_ms  = 0;
+static uint8_t Last_mode         = 255;
+
+static const char *mode_name(uint8_t m) {
+    switch (m) {
+        case INIT_MODE: return "INIT";
+        case AVERAGE_MODE: return "CAL";
+        case FLIGHT_MODE: return "FLY";
+        case PARKING_MODE: return "PARK";
+        case LOG_MODE: return "LOG";
+        case AUTO_LANDING_MODE: return "LAND";
+        case FLIP_MODE: return "FLIP";
+        default: return "?";
+    }
+}
+
+static float tilt_deg(void) {
+    return fmaxf(fabsf(Roll_angle), fabsf(Pitch_angle)) * (float)RAD_TO_DEG;
+}
+
+static void kill(const char *reason) {
+    motor_stop();
+    Mode = PARKING_MODE;
+    link_log('E', "KILL: %s", reason);
+}
+
+static void land(const char *reason) {
+    Mode = AUTO_LANDING_MODE;
+    link_log('W', "auto land: %s", reason);
+}
+
+void mission_request(const char *id) {
+    if (strcmp(id, "kill") == 0)
+        Request = REQ_KILL;  // kill always wins
+    else if (strcmp(id, "land") == 0) {
+        if (Request != REQ_KILL) Request = REQ_LAND;
+    } else if (strcmp(id, "takeoff") == 0) {
+        if (Request == REQ_NONE) Request = REQ_TAKEOFF;
+    } else
+        link_log('W', "unknown control '%s'", id);
+}
+
+void mission_set_param(const char *key, float v) {
+    if (strcmp(key, "alt") == 0) {
+        P_alt = constrain(v, 0.15f, 1.0f);
+        link_log('I', "height set to %.2f m", (float)P_alt);
+    } else if (strcmp(key, "hover") == 0) {
+        P_hover = constrain(v, 1.0f, 15.0f);
+        link_log('I', "hover set to %.0f s", (float)P_hover);
+    } else
+        link_log('W', "unknown param '%s'", key);
+}
+
+void mission_update(void) {
+    uint8_t req = __atomic_exchange_n(&Request, (uint8_t)REQ_NONE, __ATOMIC_SEQ_CST);
+    bool airborne = (Mode == FLIGHT_MODE) || (Mode == AUTO_LANDING_MODE) || (Mode == FLIP_MODE);
+
+    if (req == REQ_KILL) {
+        kill("kill command");
+    } else if (airborne && tilt_deg() > TILT_KILL_DEG) {
+        kill("tilt over 60 deg");
+    } else if (Mode == FLIGHT_MODE) {
+        if (req == REQ_LAND)
+            land("land command");
+        else if (!rc_isconnected())
+            land("link lost");
+        else if (millis() - Flight_start_ms > CLIMB_MS + (uint32_t)(P_hover * 1000.0f))
+            land("hop complete");
+        else if (Altitude2 > CEILING_M)
+            land("above ceiling");
+        else if (Under_voltage_flag >= UNDER_VOLTAGE_COUNT)
+            land("battery low");
+    } else if (req == REQ_TAKEOFF) {
+        if (Mode != PARKING_MODE)
+            link_log('W', "takeoff refused: mode %s", mode_name(Mode));
+        else if (!rc_isconnected())
+            link_log('W', "takeoff refused: no heartbeat");
+        else if (Voltage < MIN_TAKEOFF_VOLT)
+            link_log('W', "takeoff refused: battery %.2f V", (float)Voltage);
+        else if (tilt_deg() > TILT_TAKEOFF_DEG)
+            link_log('W', "takeoff refused: not level (%.0f deg)", tilt_deg());
+        else {
+            for (int i = 0; i < 20; i++) ahrs_reset();
+            Mode            = FLIGHT_MODE;
+            Alt_ref         = P_alt;
+            Flight_start_ms = millis();
+            link_log('I', "takeoff: hop to %.2f m, hover %.0f s", (float)P_alt, (float)P_hover);
+        }
+    } else if (req == REQ_LAND) {
+        link_log('I', "land ignored: mode %s", mode_name(Mode));
+    }
+
+    if (Mode != Last_mode) {
+        link_log('I', "mode %s -> %s", Last_mode == 255 ? "-" : mode_name(Last_mode), mode_name(Mode));
+        Last_mode = Mode;
+    }
+}
+
+int mission_telemetry(char *buf, size_t len) {
+    bool flying = (Mode == FLIGHT_MODE) || (Mode == AUTO_LANDING_MODE);
+    float ft    = flying ? (millis() - Flight_start_ms) / 1000.0f : 0.0f;
+    int n = snprintf(buf, len, "mode=%s;alt=%.3f;ref=%.2f;bat=%.2f;roll=%.1f;pitch=%.1f;yaw=%.1f;front=%d;ft=%.1f;link=%d",
+                     mode_name(Mode), (float)Altitude2, flying ? (float)Alt_ref : (float)P_alt, (float)Voltage,
+                     Roll_angle * (float)RAD_TO_DEG, Pitch_angle * (float)RAD_TO_DEG, Yaw_angle * (float)RAD_TO_DEG,
+                     (int)RangeFront, ft, (int)rc_isconnected());
+    return n < (int)len ? n : (int)len - 1;
+}

@@ -9,3 +9,7 @@ node_modules/
 # secrets (Wi-Fi credentials, API keys)
 .env
 secrets.h
+firmware-backups/*.bin
+
+# RoboLink bridge logs
+logs/
