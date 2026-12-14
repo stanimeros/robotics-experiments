@@ -47,9 +47,7 @@
 // The flight code tilts 36 deg at Stick = 1, so 0.28 caps the tilt at about 10 deg.
 #define STICK_TILT_SCALE 0.28f
 #define STICK_CLIMB_SCALE 0.6f  // auto altitude: target moves 0.24 m/s at full stick
-// Flip a sign if the drone moves the wrong way on the first tethered test
-#define STICK_ROLL_SIGN  1.0f
-#define STICK_PITCH_SIGN 1.0f
+// STICK_ROLL_SIGN / STICK_PITCH_SIGN live in rc.hpp
 #define LOG_LINE_LEN    120
 #define LOG_QUEUE_LEN   24
 

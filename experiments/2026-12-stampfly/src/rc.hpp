@@ -71,7 +71,11 @@ void rc_end(void);
 uint8_t rc_isconnected(void);
 uint8_t telemetry_send(uint8_t* data, uint16_t datalen);
 void send_peer_info(void);
-void link_log(char level, const char* fmt, ...);  // level: 'I' info, 'W' warning, 'E' error
+void link_log(char level, const char* fmt, ...);
+
+// Flip a sign if the drone moves the wrong way on the first tethered test
+#define STICK_ROLL_SIGN  1.0f
+#define STICK_PITCH_SIGN 1.0f  // level: 'I' info, 'W' warning, 'E' error
 
 extern volatile float Stick[16];
 extern volatile uint8_t Rc_err_flag;

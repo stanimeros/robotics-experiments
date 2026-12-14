@@ -2,6 +2,7 @@
 // Mirrors the firmware's mission logic (experiments/2026-12-stampfly/src/mission.cpp):
 // CAL -> PARK; takeoff -> FLY, climb to 0.30 m, hover 5 s -> LAND -> PARK; kill -> PARK at once.
 // Any stick input turns the hop timer off (60 s limit instead); up/down moves the target height.
+// A wall stands 1.5 m ahead of the takeoff spot, to try the obstacle stop (forward blocked under 0.40 m).
 import 'dart:async';
 import 'dart:math' as math;
 
@@ -17,7 +18,10 @@ class SimulatedStampFly extends RoboLinkDevice {
   final _rnd = math.Random();
   String _mode = 'CAL';
   double _alt = 0.02, _ref = 0.30, _bat = 4.10, _yaw = 0, _modeTime = 0, _flightTime = 0;
-  bool _manual = false;
+  bool _manual = false, _blocked = false;
+  double _pos = 0; // metres forward from takeoff
+
+  double get _frontMm => (1.5 - _pos) * 1000;
 
   @override
   Future<void> connect() async {
@@ -50,6 +54,15 @@ class SimulatedStampFly extends RoboLinkDevice {
           _log('I', 'manual control: hop timer off, 60 s limit');
         }
         _ref = (_ref + stickZ * 0.24 * dt).clamp(0.15, 1.0);
+        final near = _frontMm < (_blocked ? 500 : 400);
+        if (near != _blocked) {
+          _blocked = near;
+          _log(near ? 'W' : 'I', near ? 'obstacle ahead ${(_frontMm / 1000).toStringAsFixed(2)} m: forward blocked' : 'path ahead clear');
+        }
+        var forward = stickY;
+        if (near && forward > 0) forward = 0;
+        if (near && _frontMm < 250) forward = -0.3;
+        _pos += forward * 0.3 * dt;
         _alt += (_ref - _alt) * 0.08;
         _bat -= 0.002;
         if (!_manual && _flightTime > _climbS + _hoverS) {
@@ -78,7 +91,7 @@ class SimulatedStampFly extends RoboLinkDevice {
       'roll': ((_mode == 'FLY' ? stickX * 10 : 0) + noise(airborne ? 1 : 0.2)).toStringAsFixed(1),
       'pitch': ((_mode == 'FLY' ? stickY * 10 : 0) + noise(airborne ? 1 : 0.2)).toStringAsFixed(1),
       'yaw': _yaw.toStringAsFixed(1),
-      'front': '8190',
+      'front': airborne ? _frontMm.toStringAsFixed(0) : '9999',
       'ft': _flightTime.toStringAsFixed(1),
       'link': '1',
     });
@@ -92,6 +105,8 @@ class SimulatedStampFly extends RoboLinkDevice {
         _flightTime = 0;
         _ref = 0.30;
         _manual = false;
+        _pos = 0;
+        _blocked = false;
         _setMode('FLY');
       case 'c:land' when _mode == 'FLY':
         _log('W', 'auto land: land command');

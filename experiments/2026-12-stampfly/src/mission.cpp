@@ -2,6 +2,8 @@
 //
 // Hop: take off to P_alt, hold altitude, land by itself after CLIMB_MS + P_hover.
 // Manual: once the app sends a non-zero stick, the hop timer is off and MANUAL_MAX_MS caps the flight.
+// Obstacle stop: forward stick is ignored when the front ToF sees something within FRONT_STOP_MM,
+// and the drone tilts back gently within FRONT_BACKOFF_MM. Front only: no sensors on the sides or back.
 // Failsafes, checked every loop (400 Hz):
 //   kill command or tilt > TILT_KILL_DEG     -> motors off immediately
 //   land command, link lost, hop finished,
@@ -25,6 +27,10 @@
 #define MIN_TAKEOFF_VOLT   3.7f
 #define ALT_REF_CAP        1.0f
 #define MANUAL_MAX_MS      60000
+#define FRONT_STOP_MM      400
+#define FRONT_BACKOFF_MM   250
+#define FRONT_CLEAR_MM     500   // hysteresis: "clear" only beyond this
+#define BACKOFF_STICK      0.08f  // Stick units, flight code tilts 36 deg per unit: about 3 deg back
 
 void motor_stop(void);
 
@@ -146,6 +152,22 @@ void mission_update(void) {
     if (Mode != FLIGHT_MODE || !rc_isconnected()) center_sticks();
     if (Mode == FLIGHT_MODE && Alt_ref > ALT_REF_CAP) Alt_ref = ALT_REF_CAP;
 
+    // Obstacle stop (front only)
+    static bool blocked = false;
+    int16_t front       = Front_mm;
+    bool near           = Mode == FLIGHT_MODE && front < (blocked ? FRONT_CLEAR_MM : FRONT_STOP_MM);
+    if (near) {
+        if (STICK_PITCH_SIGN * Stick[ELEVATOR] > 0) Stick[ELEVATOR] = 0;  // no forward
+        if (front < FRONT_BACKOFF_MM) Stick[ELEVATOR] = -STICK_PITCH_SIGN * BACKOFF_STICK;
+    }
+    if (near != blocked) {
+        blocked = near;
+        if (near)
+            link_log('W', "obstacle ahead %.2f m: forward blocked", front / 1000.0f);
+        else if (Mode == FLIGHT_MODE)
+            link_log('I', "path ahead clear");
+    }
+
     if (Mode != Last_mode) {
         link_log('I', "mode %s -> %s", Last_mode == 255 ? "-" : mode_name(Last_mode), mode_name(Mode));
         Last_mode = Mode;
@@ -158,6 +180,6 @@ int mission_telemetry(char *buf, size_t len) {
     int n = snprintf(buf, len, "mode=%s;alt=%.3f;ref=%.2f;bat=%.2f;roll=%.1f;pitch=%.1f;yaw=%.1f;front=%d;ft=%.1f;link=%d",
                      mode_name(Mode), (float)Altitude2, flying ? (float)Alt_ref : (float)P_alt, (float)Voltage,
                      Roll_angle * (float)RAD_TO_DEG, Pitch_angle * (float)RAD_TO_DEG, Yaw_angle * (float)RAD_TO_DEG,
-                     (int)RangeFront, ft, (int)rc_isconnected());
+                     (int)Front_mm, ft, (int)rc_isconnected());
     return n < (int)len ? n : (int)len - 1;
 }

@@ -58,6 +58,7 @@ volatile int16_t RawRange      = 0;
 volatile int16_t Range         = 0;
 volatile int16_t RawRangeFront = 0;
 volatile int16_t RangeFront    = 0;
+volatile int16_t Front_mm      = 9999;  // front distance for obstacle stop, 9999 = nothing seen
 volatile float Altitude        = 0.0f;
 volatile float Altitude2       = 0.0f;
 volatile float Alt_velocity    = 0.0f;
@@ -282,7 +283,13 @@ float sensor_read(void) {
                 // 距離の値の更新
                 // old_range[0] = dist;
                 RawRange = tof_bottom_get_range();
-                if (Mode == PARKING_MODE) RawRangeFront = tof_front_get_range();
+                // Front ToF: every cycle while parked (stock), about 10 Hz in flight (obstacle stop)
+                static uint8_t front_cnt = 0;
+                if (Mode == PARKING_MODE || ++front_cnt >= 3) {
+                    front_cnt     = 0;
+                    RawRangeFront = tof_front_get_range();
+                    Front_mm      = RawRangeFront > 0 ? RawRangeFront : 9999;
+                }
                 // USBSerial.printf("%9.6f %d\n\r", Elapsed_time, RawRange);
                 if (RawRange > 20) {
                     Range = RawRange;

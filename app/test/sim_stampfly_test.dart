@@ -54,6 +54,13 @@ void main() {
     await tester.pump(const Duration(seconds: 10)); // past the hop time: still flying
     expect(sim.telemetry['mode'], 'FLY');
 
+    // Full forward toward the wall 1.5 m ahead: it must stop short of it
+    sim.setSticks(y: 1);
+    await tester.pump(const Duration(seconds: 10));
+    expect(sim.num('front')!, greaterThan(200));
+    expect(sim.events.any((e) => e.text.startsWith('obstacle ahead')), isTrue);
+    sim.setSticks(y: 0);
+
     await sim.close();
     sim.dispose();
   });

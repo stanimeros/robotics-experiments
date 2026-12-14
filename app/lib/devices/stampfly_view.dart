@@ -31,6 +31,8 @@ class StampFlyView extends StatelessWidget {
               Text('STATUS', style: Hud.label()),
               const SizedBox(height: 6),
               Text(status, style: Hud.value(size: 28, color: color).copyWith(letterSpacing: 6)),
+              if (mode == 'FLY' || mode == 'LAND')
+                Text('${d.num('ft')?.toStringAsFixed(1) ?? '0.0'} s', style: Hud.value(size: 13, color: Hud.dim)),
             ],
           ),
         ),
@@ -42,7 +44,7 @@ class StampFlyView extends StatelessWidget {
               Readout(label: 'Altitude', value: d.num('alt')?.toStringAsFixed(2) ?? '—', unit: 'm'),
               Readout(label: 'Target', value: d.num('ref')?.toStringAsFixed(2) ?? '—', unit: 'm'),
               Readout(label: 'Battery', value: d.num('bat')?.toStringAsFixed(2) ?? '—', unit: 'V'),
-              Readout(label: 'Time', value: d.num('ft')?.toStringAsFixed(1) ?? '—', unit: 's'),
+              _front(d.num('front')),
             ],
           ),
         ),
@@ -104,6 +106,13 @@ class StampFlyView extends StatelessWidget {
         ),
       ],
     );
+  }
+
+  /// Front distance; 9999 or anything past 2 m means nothing in range.
+  Widget _front(double? mm) {
+    if (mm == null || mm <= 0 || mm >= 2000) return const Readout(label: 'Front', value: 'clear');
+    final color = mm < 400 ? Hud.red : (mm < 800 ? Hud.amber : Hud.text);
+    return Readout(label: 'Front', value: (mm / 1000).toStringAsFixed(2), unit: 'm', color: color);
   }
 
   (String, Color) _status(String mode, bool killed, bool connected) {

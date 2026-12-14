@@ -93,6 +93,7 @@ extern volatile float Az_bias;
 extern Alt_kalman EstimatedAltitude;
 extern volatile int16_t RawRangeFront;
 extern volatile int16_t RangeFront;
+extern volatile int16_t Front_mm;
 
 void sensor_init(void);
 float sensor_read(void);
