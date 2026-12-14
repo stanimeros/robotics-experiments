@@ -146,7 +146,10 @@ class BleRoboLinkDevice extends RoboLinkDevice {
       setState(LinkState.connected);
       appEvent('connected (${manifest!.name} fw ${manifest!.firmware})');
     } catch (e) {
-      appEvent('connect failed: $e');
+      appEvent('connect failed: ${e.toString().split('\n').first}');
+      try {
+        await UniversalBle.disconnect(id); // start the next attempt from a clean link
+      } catch (_) {}
       _scheduleReconnect();
     }
   }

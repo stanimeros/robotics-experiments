@@ -32,6 +32,7 @@ Advertised name: `<Type>-<last 4 hex of MAC>`, e.g. `StampFly-1A2B`.
 }
 ```
 
+- **Keep the manifest under 512 bytes**: that is the BLE limit for one value, and longer ones end up empty. `telemetry`, `controls` and `params` are optional.
 - `heartbeat_ms`: how often the app must send `hb`. Omit or `0` if the device needs no heartbeat.
 - `failsafe_ms`: after this long without any command, the device goes to its safe state (the drone auto-lands).
 - `kind: hold`: the app requires a press-and-hold, for destructive controls.

@@ -64,27 +64,15 @@ static NimBLECharacteristic *Telem_char    = nullptr;
 static NimBLECharacteristic *Log_char      = nullptr;
 static QueueHandle_t Log_queue             = nullptr;
 
+// Manifest: keep it under 512 bytes, the BLE limit for one attribute value (NimBLE silently
+// refuses longer values and the app then reads an empty manifest).
 static const char *MANIFEST =
-    "{\"v\":1,\"type\":\"stampfly\",\"name\":\"StampFly\",\"fw\":\"0.1.0\","
-    "\"heartbeat_ms\":50,\"failsafe_ms\":500,"
-    "\"telemetry\":["
-    "{\"k\":\"mode\",\"label\":\"Mode\"},"
-    "{\"k\":\"alt\",\"label\":\"Altitude\",\"unit\":\"m\",\"min\":0,\"max\":1.5},"
-    "{\"k\":\"ref\",\"label\":\"Target\",\"unit\":\"m\"},"
-    "{\"k\":\"bat\",\"label\":\"Battery\",\"unit\":\"V\",\"min\":3.3,\"max\":4.2},"
-    "{\"k\":\"roll\",\"label\":\"Roll\",\"unit\":\"deg\"},"
-    "{\"k\":\"pitch\",\"label\":\"Pitch\",\"unit\":\"deg\"},"
-    "{\"k\":\"yaw\",\"label\":\"Yaw\",\"unit\":\"deg\"},"
-    "{\"k\":\"front\",\"label\":\"Front\",\"unit\":\"mm\"},"
-    "{\"k\":\"ft\",\"label\":\"Flight time\",\"unit\":\"s\"}],"
+    "{\"v\":1,\"type\":\"stampfly\",\"name\":\"StampFly\",\"fw\":\"0.2.0\","
+    "\"heartbeat_ms\":50,\"failsafe_ms\":500,\"sticks\":true,"
     "\"controls\":["
-    "{\"id\":\"takeoff\",\"label\":\"Hop\",\"kind\":\"tap\",\"style\":\"primary\"},"
+    "{\"id\":\"takeoff\",\"label\":\"Hop\",\"kind\":\"tap\"},"
     "{\"id\":\"land\",\"label\":\"Land\",\"kind\":\"tap\",\"style\":\"warn\"},"
-    "{\"id\":\"kill\",\"label\":\"Kill\",\"kind\":\"hold\",\"style\":\"danger\"}],"
-    "\"sticks\":true,"
-    "\"params\":["
-    "{\"k\":\"alt\",\"label\":\"Height\",\"unit\":\"m\",\"min\":0.15,\"max\":1.0,\"step\":0.05,\"val\":0.3},"
-    "{\"k\":\"hover\",\"label\":\"Hover\",\"unit\":\"s\",\"min\":1,\"max\":15,\"step\":1,\"val\":5}]}";
+    "{\"id\":\"kill\",\"label\":\"Kill\",\"kind\":\"hold\",\"style\":\"danger\"}]}";
 
 void link_log(char level, const char *fmt, ...) {
     char line[LOG_LINE_LEN];
