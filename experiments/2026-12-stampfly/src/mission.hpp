@@ -9,6 +9,7 @@
 void mission_update(void);                        // call once per control loop, before the mode switch
 void mission_request(const char *id);             // "takeoff" | "land" | "kill" (thread-safe)
 void mission_set_param(const char *key, float v);  // "alt" | "hover"
+void mission_manual_input(void);                  // a non-zero stick arrived: no hop timer, 60 s cap
 int mission_telemetry(char *buf, size_t len);     // one telemetry line, returns length
 
 #endif

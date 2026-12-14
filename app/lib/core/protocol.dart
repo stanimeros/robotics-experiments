@@ -16,7 +16,16 @@ class Manifest {
   final String firmware;
   final int heartbeatMs;
 
-  const Manifest({required this.type, required this.name, required this.firmware, required this.heartbeatMs});
+  /// The device takes manual stick input (`s:x,y,z`).
+  final bool sticks;
+
+  const Manifest({
+    required this.type,
+    required this.name,
+    required this.firmware,
+    required this.heartbeatMs,
+    this.sticks = false,
+  });
 
   factory Manifest.parse(List<int> bytes) {
     final j = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
@@ -25,6 +34,7 @@ class Manifest {
       name: j['name'] as String? ?? 'Device',
       firmware: j['fw'] as String? ?? '?',
       heartbeatMs: (j['heartbeat_ms'] as num?)?.toInt() ?? 0,
+      sticks: j['sticks'] == true,
     );
   }
 }

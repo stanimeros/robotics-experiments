@@ -36,4 +36,25 @@ void main() {
     await sim.close();
     sim.dispose();
   });
+
+  testWidgets('sticks turn off the hop timer and move the target height', (tester) async {
+    final sim = SimulatedStampFly();
+    final connecting = sim.connect();
+    await tester.pump(const Duration(seconds: 1));
+    await connecting;
+    await tester.pump(const Duration(seconds: 3));
+
+    await sim.control('takeoff');
+    await tester.pump(const Duration(seconds: 1));
+    sim.setSticks(z: 1);
+    await tester.pump(const Duration(seconds: 1));
+    sim.setSticks(z: 0);
+    expect(sim.num('ref')!, greaterThan(0.45));
+
+    await tester.pump(const Duration(seconds: 10)); // past the hop time: still flying
+    expect(sim.telemetry['mode'], 'FLY');
+
+    await sim.close();
+    sim.dispose();
+  });
 }

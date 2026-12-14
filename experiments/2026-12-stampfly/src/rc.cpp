@@ -42,6 +42,14 @@
 #define RL_LOG_UUID     "6e0f0004-7a1c-4b2e-9c3d-52a1f0e4b7d1"
 
 #define LINK_TIMEOUT_MS 500  // no heartbeat for this long = link lost = auto land
+
+// Manual sticks "s:x,y,z", each -1..1 (x right, y forward, z up).
+// The flight code tilts 36 deg at Stick = 1, so 0.28 caps the tilt at about 10 deg.
+#define STICK_TILT_SCALE 0.28f
+#define STICK_CLIMB_SCALE 0.6f  // auto altitude: target moves 0.24 m/s at full stick
+// Flip a sign if the drone moves the wrong way on the first tethered test
+#define STICK_ROLL_SIGN  1.0f
+#define STICK_PITCH_SIGN 1.0f
 #define LOG_LINE_LEN    120
 #define LOG_QUEUE_LEN   24
 
@@ -75,6 +83,7 @@ static const char *MANIFEST =
     "{\"id\":\"takeoff\",\"label\":\"Hop\",\"kind\":\"tap\",\"style\":\"primary\"},"
     "{\"id\":\"land\",\"label\":\"Land\",\"kind\":\"tap\",\"style\":\"warn\"},"
     "{\"id\":\"kill\",\"label\":\"Kill\",\"kind\":\"hold\",\"style\":\"danger\"}],"
+    "\"sticks\":true,"
     "\"params\":["
     "{\"k\":\"alt\",\"label\":\"Height\",\"unit\":\"m\",\"min\":0.15,\"max\":1.0,\"step\":0.05,\"val\":0.3},"
     "{\"k\":\"hover\",\"label\":\"Hover\",\"unit\":\"s\",\"min\":1,\"max\":15,\"step\":1,\"val\":5}]}";
@@ -94,6 +103,19 @@ void link_log(char level, const char *fmt, ...) {
 static void handle_command(const std::string &cmd) {
     Last_heartbeat_ms = millis();
     if (cmd == "hb") return;
+    if (cmd.rfind("s:", 0) == 0) {
+        float x = 0, y = 0, z = 0;
+        if (sscanf(cmd.c_str() + 2, "%f,%f,%f", &x, &y, &z) != 3) return;
+        x = constrain(x, -1.0f, 1.0f);
+        y = constrain(y, -1.0f, 1.0f);
+        z = constrain(z, -1.0f, 1.0f);
+        if (Mode != FLIGHT_MODE) x = y = z = 0;  // sticks only act while flying
+        Stick[AILERON]  = STICK_ROLL_SIGN * STICK_TILT_SCALE * x;
+        Stick[ELEVATOR] = STICK_PITCH_SIGN * STICK_TILT_SCALE * y;
+        Stick[THROTTLE] = STICK_CLIMB_SCALE * z;
+        if (x != 0 || y != 0 || z != 0) mission_manual_input();
+        return;
+    }
     if (cmd.rfind("c:", 0) == 0) {
         mission_request(cmd.substr(2).c_str());
     } else if (cmd.rfind("p:", 0) == 0) {

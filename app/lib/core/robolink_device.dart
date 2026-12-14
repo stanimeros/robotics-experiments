@@ -33,6 +33,21 @@ abstract class RoboLinkDevice extends ChangeNotifier {
   Future<void> connect();
   Future<void> close();
 
+  /// Manual sticks, each -1..1: x right, y forward, z up. Sent with every heartbeat.
+  double stickX = 0, stickY = 0, stickZ = 0;
+
+  void setSticks({double? x, double? y, double? z}) {
+    stickX = (x ?? stickX).clamp(-1, 1);
+    stickY = (y ?? stickY).clamp(-1, 1);
+    stickZ = (z ?? stickZ).clamp(-1, 1);
+  }
+
+  /// What the heartbeat carries: the sticks if the device takes them, else a plain `hb`.
+  @protected
+  String get heartbeatText => manifest?.sticks == true
+      ? 's:${stickX.toStringAsFixed(2)},${stickY.toStringAsFixed(2)},${stickZ.toStringAsFixed(2)}'
+      : 'hb';
+
   /// Send a raw command (see the protocol doc).
   @protected
   Future<void> send(String text);
@@ -126,7 +141,7 @@ class BleRoboLinkDevice extends RoboLinkDevice {
       await UniversalBle.subscribeNotifications(id, RoboLinkUuids.service, RoboLinkUuids.log);
 
       final hb = manifest!.heartbeatMs;
-      if (hb > 0) _heartbeat = Timer.periodic(Duration(milliseconds: hb), (_) => _write('hb', queue: 'hb'));
+      if (hb > 0) _heartbeat = Timer.periodic(Duration(milliseconds: hb), (_) => _write(heartbeatText, queue: 'hb'));
 
       setState(LinkState.connected);
       appEvent('connected (${manifest!.name} fw ${manifest!.firmware})');

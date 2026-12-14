@@ -1,4 +1,4 @@
-// Controller for the M5Stamp Fly: status, altitude, battery, hop / land / kill.
+// Controller for the M5Stamp Fly: status, altitude, battery, drag pad + up/down, hop / land / kill.
 import 'package:material_ui/material_ui.dart';
 
 import '../core/robolink_device.dart';
@@ -18,18 +18,19 @@ class StampFlyView extends StatelessWidget {
     final killed = d.events.firstOrNull?.text.startsWith('KILL') == true &&
         DateTime.now().difference(d.events.first.time) < const Duration(seconds: 3);
     final (status, color) = _status(mode, killed, connected);
+    final flying = connected && mode == 'FLY';
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         HudPanel(
           accent: color,
-          padding: const EdgeInsets.symmetric(vertical: 22, horizontal: 18),
+          padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 18),
           child: Column(
             children: [
               Text('STATUS', style: Hud.label()),
               const SizedBox(height: 6),
-              Text(status, style: Hud.value(size: 34, color: color).copyWith(letterSpacing: 6)),
+              Text(status, style: Hud.value(size: 28, color: color).copyWith(letterSpacing: 6)),
             ],
           ),
         ),
@@ -47,33 +48,56 @@ class StampFlyView extends StatelessWidget {
         ),
         const Spacer(),
         EventTicker(device: d),
-        const SizedBox(height: 12),
+        const SizedBox(height: 8),
+
+        // Manual control: drag pad steers, up/down moves the target height
+        Row(
+          children: [
+            DragPad(enabled: flying, onChanged: (x, y) => d.setSticks(x: x, y: y)),
+            const Spacer(),
+            Column(
+              children: [
+                PressButton(
+                  icon: Icons.keyboard_arrow_up,
+                  enabled: flying,
+                  onChanged: (on) => d.setSticks(z: on ? 1 : 0),
+                ),
+                const SizedBox(height: 12),
+                PressButton(
+                  icon: Icons.keyboard_arrow_down,
+                  enabled: flying,
+                  onChanged: (on) => d.setSticks(z: on ? -1 : 0),
+                ),
+              ],
+            ),
+          ],
+        ),
+        const SizedBox(height: 16),
+
         Row(
           children: [
             Expanded(
-              child: Column(
-                children: [
-                  GlowButton(
-                    label: 'Hop',
-                    icon: Icons.flight_takeoff,
-                    color: Hud.cyan,
-                    onPressed: connected && mode == 'PARK' ? () => d.control('takeoff') : null,
-                  ),
-                  const SizedBox(height: 12),
-                  GlowButton(
-                    label: 'Land',
-                    icon: Icons.flight_land,
-                    color: Hud.amber,
-                    onPressed: connected && mode == 'FLY' ? () => d.control('land') : null,
-                  ),
-                ],
+              child: GlowButton(
+                label: 'Hop',
+                icon: Icons.flight_takeoff,
+                color: Hud.cyan,
+                onPressed: connected && mode == 'PARK' ? () => d.control('takeoff') : null,
               ),
             ),
-            const SizedBox(width: 16),
+            const SizedBox(width: 12),
+            Expanded(
+              child: GlowButton(
+                label: 'Land',
+                icon: Icons.flight_land,
+                color: Hud.amber,
+                onPressed: flying ? () => d.control('land') : null,
+              ),
+            ),
+            const SizedBox(width: 12),
             HoldButton(
               label: 'Kill',
               color: Hud.red,
-              size: 140,
+              size: 100,
               onConfirmed: d.state == LinkState.connected ? () => d.control('kill') : null,
             ),
           ],

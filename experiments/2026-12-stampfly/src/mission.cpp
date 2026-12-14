@@ -1,6 +1,7 @@
 // Autonomous hop mission and failsafes. See mission.hpp.
 //
 // Hop: take off to P_alt, hold altitude, land by itself after CLIMB_MS + P_hover.
+// Manual: once the app sends a non-zero stick, the hop timer is off and MANUAL_MAX_MS caps the flight.
 // Failsafes, checked every loop (400 Hz):
 //   kill command or tilt > TILT_KILL_DEG     -> motors off immediately
 //   land command, link lost, hop finished,
@@ -22,6 +23,8 @@
 #define TILT_TAKEOFF_DEG   10.0f
 #define CEILING_M          1.2f
 #define MIN_TAKEOFF_VOLT   3.7f
+#define ALT_REF_CAP        1.0f
+#define MANUAL_MAX_MS      60000
 
 void motor_stop(void);
 
@@ -30,6 +33,7 @@ static volatile float P_alt      = 0.30f;
 static volatile float P_hover    = 5.0f;
 static uint32_t Flight_start_ms  = 0;
 static uint8_t Last_mode         = 255;
+static volatile bool Manual      = false;
 
 static const char *mode_name(uint8_t m) {
     switch (m) {
@@ -81,6 +85,20 @@ void mission_set_param(const char *key, float v) {
         link_log('W', "unknown param '%s'", key);
 }
 
+void mission_manual_input(void) {
+    if (!Manual && Mode == FLIGHT_MODE) {
+        Manual = true;
+        link_log('I', "manual control: hop timer off, %d s limit", MANUAL_MAX_MS / 1000);
+    }
+}
+
+static void center_sticks(void) {
+    Stick[AILERON]  = 0;
+    Stick[ELEVATOR] = 0;
+    Stick[THROTTLE] = 0;
+    Stick[RUDDER]   = 0;
+}
+
 void mission_update(void) {
     uint8_t req = __atomic_exchange_n(&Request, (uint8_t)REQ_NONE, __ATOMIC_SEQ_CST);
     bool airborne = (Mode == FLIGHT_MODE) || (Mode == AUTO_LANDING_MODE) || (Mode == FLIP_MODE);
@@ -94,8 +112,10 @@ void mission_update(void) {
             land("land command");
         else if (!rc_isconnected())
             land("link lost");
-        else if (millis() - Flight_start_ms > CLIMB_MS + (uint32_t)(P_hover * 1000.0f))
+        else if (!Manual && millis() - Flight_start_ms > CLIMB_MS + (uint32_t)(P_hover * 1000.0f))
             land("hop complete");
+        else if (Manual && millis() - Flight_start_ms > MANUAL_MAX_MS)
+            land("flight time limit");
         else if (Altitude2 > CEILING_M)
             land("above ceiling");
         else if (Under_voltage_flag >= UNDER_VOLTAGE_COUNT)
@@ -111,6 +131,8 @@ void mission_update(void) {
             link_log('W', "takeoff refused: not level (%.0f deg)", tilt_deg());
         else {
             for (int i = 0; i < 20; i++) ahrs_reset();
+            center_sticks();
+            Manual          = false;
             Mode            = FLIGHT_MODE;
             Alt_ref         = P_alt;
             Flight_start_ms = millis();
@@ -119,6 +141,10 @@ void mission_update(void) {
     } else if (req == REQ_LAND) {
         link_log('I', "land ignored: mode %s", mode_name(Mode));
     }
+
+    // Sticks only steer while flying with a live link; landing and parking always see them centred
+    if (Mode != FLIGHT_MODE || !rc_isconnected()) center_sticks();
+    if (Mode == FLIGHT_MODE && Alt_ref > ALT_REF_CAP) Alt_ref = ALT_REF_CAP;
 
     if (Mode != Last_mode) {
         link_log('I', "mode %s -> %s", Last_mode == 255 ? "-" : mode_name(Last_mode), mode_name(Mode));

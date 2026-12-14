@@ -17,6 +17,7 @@ Based on [m5stack/M5StampFly](https://github.com/m5stack/M5StampFly) (MIT, origi
 | **Hop** in the app | Takes off to 0.30 m, hovers 5 s, lands by itself |
 | **Land** | Auto landing (descends about 0.15 m/s) |
 | **Kill** (hold) | Motors off immediately |
+| **Drag pad** / **▲ ▼** while flying | Tilts up to about 10° toward the drag; ▲ ▼ move the target height (max 1.0 m). Release = level and hover (it will drift: no position hold yet). The first stick input turns the hop timer off; flights are then capped at 60 s |
 | No heartbeat from the app for 0.5 s (app closed, phone locked, out of range) | Auto landing |
 | Tilt over 60° | Motors off |
 | Above 1.2 m, or battery low | Auto landing |
@@ -32,6 +33,7 @@ Takeoff is refused unless the drone is parked, the app is connected, the battery
 
 ## Safety
 - First tests: **props off**. Then props on, on a short cord tied under the body to something heavy.
+- First manual test: tiny drags only, and check the direction. If it goes the wrong way, flip `STICK_ROLL_SIGN` or `STICK_PITCH_SIGN` in `src/rc.cpp`.
 - Empty room, soft floor, nobody within 2 m.
 
 ## Notes
