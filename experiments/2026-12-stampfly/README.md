@@ -2,7 +2,7 @@
 
 **Goal:** the drone flies by itself (take off, hover, land) while the phone app only watches and can stop it. No manual steering.
 
-**Hardware:** M5Stamp Fly v1.1 (ESP32-S3, IMU, ToF height sensor, optical flow, 300mAh LiPo). iPhone with the app in `app/`.
+**Hardware:** M5Stamp Fly v1.1 (ESP32-S3, IMU, barometer, ToF distance sensors facing down and forward, 300mAh LiPo; no optical flow, so no position hold). iPhone with the app in `app/`.
 
 ## What changed from the stock firmware
 Based on [m5stack/M5StampFly](https://github.com/m5stack/M5StampFly) (MIT, original authors Kouhei Ito and M5Stack). The flight control code is untouched.
