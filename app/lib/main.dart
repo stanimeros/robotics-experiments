@@ -16,6 +16,7 @@ void main() {
   WidgetsFlutterBinding.ensureInitialized();
   SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
   MacBridge.instance.start();
+  AppLifecycleListener(onResume: MacBridge.instance.resume);
   runApp(const MissionControlApp());
 }
 

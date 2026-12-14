@@ -17,7 +17,7 @@ Based on [m5stack/M5StampFly](https://github.com/m5stack/M5StampFly) (MIT, origi
 | **Hop** in the app | Takes off to 0.30 m, hovers 5 s, lands by itself |
 | **Land** | Auto landing (descends about 0.15 m/s) |
 | **Kill** (hold) | Motors off immediately |
-| **Drag pad** / **▲ ▼** while flying | Tilts up to about 10° toward the drag; ▲ ▼ move the target height (max 1.0 m). Release = level and hover (it will drift: no position hold yet). The first stick input turns the hop timer off; flights are then capped at 60 s |
+| **Drag pad** / **▲ ▼** while flying | Tilts up to about 5° toward the drag (gentle mode); ▲ ▼ move the target height (max 1.0 m). Release = level and hover (it will drift: no position hold yet). The first stick input turns the hop timer off; flights are then capped at 60 s |
 | No heartbeat from the app for 0.5 s (app closed, phone locked, out of range) | Auto landing |
 | Something within 0.40 m in front (front ToF, about 10 Hz in flight) | Forward drag ignored; within 0.25 m it tilts back gently. Front only: sides and back are unprotected, thin things (cables, chair legs) may be missed |
 | Tilt over 60° | Motors off |
@@ -38,4 +38,9 @@ Takeoff is refused unless the drone is parked, the app is connected, the battery
 - Empty room, soft floor, nobody within 2 m.
 
 ## Notes
-- Not flown yet (2026-12-14). Firmware and app written, not tested on hardware.
+- 2026-12-14, first hardware tests: BLE link, telemetry, Mac logs and calibration work.
+  - Hop spins up for about 2.5 s before lift-off. Land pressed during that time stops the motors (it is still on the ground), which looked like a kill.
+  - One lift-off to about 0.2 m ended in a motor cut from the stock over-G protection (jolt over 2 g). Now logged.
+  - Battery at 3.70 V resting sags to 3.4 V under load: takeoff is refused below 3.7 V. The drone cannot charge its battery over USB-C (no charger on the board); use the Atom JoyStick slot or a JST-PH LiPo charger, checking polarity first.
+  - Calibrate only on a flat table, untouched: hand-held runs gave trims that varied by several degrees.
+  - Next: charged battery, tethered hop without touching anything, then check whether drift is steady (calibration) or random (needs optical flow).

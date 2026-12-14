@@ -53,7 +53,7 @@ class SimulatedStampFly extends RoboLinkDevice {
           _manual = true;
           _log('I', 'manual control: hop timer off, 60 s limit');
         }
-        _ref = (_ref + stickZ * 0.24 * dt).clamp(0.15, 1.0);
+        _ref = (_ref + stickZ * 0.14 * dt).clamp(0.15, 1.0);
         final near = _frontMm < (_blocked ? 500 : 400);
         if (near != _blocked) {
           _blocked = near;
@@ -62,7 +62,7 @@ class SimulatedStampFly extends RoboLinkDevice {
         var forward = stickY;
         if (near && forward > 0) forward = 0;
         if (near && _frontMm < 250) forward = -0.3;
-        _pos += forward * 0.3 * dt;
+        _pos += forward * 0.15 * dt;
         _alt += (_ref - _alt) * 0.08;
         _bat -= 0.002;
         if (!_manual && _flightTime > _climbS + _hoverS) {
@@ -88,8 +88,8 @@ class SimulatedStampFly extends RoboLinkDevice {
       'alt': (_alt + noise(airborne ? 0.01 : 0.002)).toStringAsFixed(3),
       'ref': _ref.toStringAsFixed(2),
       'bat': _bat.toStringAsFixed(2),
-      'roll': ((_mode == 'FLY' ? stickX * 10 : 0) + noise(airborne ? 1 : 0.2)).toStringAsFixed(1),
-      'pitch': ((_mode == 'FLY' ? stickY * 10 : 0) + noise(airborne ? 1 : 0.2)).toStringAsFixed(1),
+      'roll': ((_mode == 'FLY' ? stickX * 5 : 0) + noise(airborne ? 1 : 0.2)).toStringAsFixed(1),
+      'pitch': ((_mode == 'FLY' ? stickY * 5 : 0) + noise(airborne ? 1 : 0.2)).toStringAsFixed(1),
       'yaw': _yaw.toStringAsFixed(1),
       'front': airborne ? _frontMm.toStringAsFixed(0) : '9999',
       'ft': _flightTime.toStringAsFixed(1),
@@ -111,6 +111,12 @@ class SimulatedStampFly extends RoboLinkDevice {
       case 'c:land' when _mode == 'FLY':
         _log('W', 'auto land: land command');
         _setMode('LAND');
+      case 'c:calibrate' when _mode == 'PARK':
+        _log('I', 'calibrating: keep it flat and still');
+        _setMode('CAL');
+        Future<void>.delayed(const Duration(milliseconds: 2600), () {
+          if (_mode == 'PARK') _log('I', 'calibrated: level trim roll 0.4, pitch -0.7 deg (saved)');
+        });
       case 'c:kill':
         if (_mode == 'PARK' && _modeTime < 0.5) return; // repeats of the same kill
         _log('E', 'KILL: kill command');

@@ -58,7 +58,8 @@ volatile int16_t RawRange      = 0;
 volatile int16_t Range         = 0;
 volatile int16_t RawRangeFront = 0;
 volatile int16_t RangeFront    = 0;
-volatile int16_t Front_mm      = 9999;  // front distance for obstacle stop, 9999 = nothing seen
+volatile int16_t Front_mm      = 9999;
+volatile float Trim_roll = 0.0f, Trim_pitch = 0.0f;  // level trim in rad, set by mission.cpp calibration  // front distance for obstacle stop, 9999 = nothing seen
 volatile float Altitude        = 0.0f;
 volatile float Altitude2       = 0.0f;
 volatile float Alt_velocity    = 0.0f;
@@ -261,8 +262,8 @@ float sensor_read(void) {
 
         Drone_ahrs.updateIMU((Pitch_rate) * (float)RAD_TO_DEG, (Roll_rate) * (float)RAD_TO_DEG,
                              -(Yaw_rate) * (float)RAD_TO_DEG, Accel_y, Accel_x, -Accel_z);
-        Roll_angle  = Drone_ahrs.getPitch() * (float)DEG_TO_RAD;
-        Pitch_angle = Drone_ahrs.getRoll() * (float)DEG_TO_RAD;
+        Roll_angle  = Drone_ahrs.getPitch() * (float)DEG_TO_RAD - Trim_roll;
+        Pitch_angle = Drone_ahrs.getRoll() * (float)DEG_TO_RAD - Trim_pitch;
         Yaw_angle   = -Drone_ahrs.getYaw() * (float)DEG_TO_RAD;
 
         // for debug

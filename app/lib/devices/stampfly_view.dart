@@ -17,7 +17,9 @@ class StampFlyView extends StatelessWidget {
     final mode = d.telemetry['mode'] ?? '';
     final killed = d.events.firstOrNull?.text.startsWith('KILL') == true &&
         DateTime.now().difference(d.events.first.time) < const Duration(seconds: 3);
-    final (status, color) = _status(mode, killed, connected);
+    // Hop spins up for about 2.5 s before it leaves the ground
+    final takingOff = mode == 'FLY' && (d.num('alt') ?? 0) < 0.1 && (d.num('ft') ?? 0) < 4;
+    final (status, color) = takingOff ? ('TAKING OFF', Hud.cyan) : _status(mode, killed, connected);
     final flying = connected && mode == 'FLY';
 
     return Column(
@@ -47,6 +49,15 @@ class StampFlyView extends StatelessWidget {
               _front(d.num('front')),
             ],
           ),
+        ),
+        const SizedBox(height: 12),
+        // Re-runs the gyro calibration and measures the level trim (parked, on a flat surface)
+        GlowButton(
+          label: mode == 'CAL' ? 'Calibrating…' : 'Calibrate level',
+          icon: Icons.straighten,
+          color: Hud.violet,
+          height: 44,
+          onPressed: connected && mode == 'PARK' ? () => d.control('calibrate') : null,
         ),
         const Spacer(),
         EventTicker(device: d),

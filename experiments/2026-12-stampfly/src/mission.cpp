@@ -2,6 +2,8 @@
 //
 // Hop: take off to P_alt, hold altitude, land by itself after CLIMB_MS + P_hover.
 // Manual: once the app sends a non-zero stick, the hop timer is off and MANUAL_MAX_MS caps the flight.
+// Calibrate (parked only): re-runs the gyro calibration, then measures how far "level" is off
+// and subtracts it from roll/pitch from then on (saved in flash, loaded at boot).
 // Obstacle stop: forward stick is ignored when the front ToF sees something within FRONT_STOP_MM,
 // and the drone tilts back gently within FRONT_BACKOFF_MM. Front only: no sensors on the sides or back.
 // Failsafes, checked every loop (400 Hz):
@@ -10,6 +12,7 @@
 //   above CEILING_M, or battery low          -> automatic landing
 #include "mission.hpp"
 #include <Arduino.h>
+#include <Preferences.h>
 #include <math.h>
 #include "flight_control.hpp"
 #include "sensor.hpp"
@@ -19,6 +22,7 @@
 #define REQ_TAKEOFF 1
 #define REQ_LAND    2
 #define REQ_KILL    3
+#define REQ_CALIBRATE 4
 
 #define CLIMB_MS           3000
 #define TILT_KILL_DEG      60.0f
@@ -32,7 +36,12 @@
 #define FRONT_CLEAR_MM     500   // hysteresis: "clear" only beyond this
 #define BACKOFF_STICK      0.08f  // Stick units, flight code tilts 36 deg per unit: about 3 deg back
 
+#define TRIM_SETTLE_LOOPS  200  // 0.5 s for the attitude estimate to settle after the gyro calibration
+#define TRIM_SAMPLE_LOOPS  400  // then average 1 s
+#define TRIM_MAX_DEG       8.0f // more than this is not a trim error: the surface is not flat
+
 void motor_stop(void);
+extern uint16_t OffsetCounter;
 
 static volatile uint8_t Request  = REQ_NONE;
 static volatile float P_alt      = 0.30f;
@@ -40,6 +49,10 @@ static volatile float P_hover    = 5.0f;
 static uint32_t Flight_start_ms  = 0;
 static uint8_t Last_mode         = 255;
 static volatile bool Manual      = false;
+static int Trim_count            = -1;  // -1 idle, else loops spent parked since calibration started
+static float Trim_roll_sum = 0, Trim_pitch_sum = 0;
+static bool Trim_loaded          = false;
+static Preferences Prefs;
 
 static const char *mode_name(uint8_t m) {
     switch (m) {
@@ -76,6 +89,8 @@ void mission_request(const char *id) {
         if (Request != REQ_KILL) Request = REQ_LAND;
     } else if (strcmp(id, "takeoff") == 0) {
         if (Request == REQ_NONE) Request = REQ_TAKEOFF;
+    } else if (strcmp(id, "calibrate") == 0) {
+        if (Request == REQ_NONE) Request = REQ_CALIBRATE;
     } else
         link_log('W', "unknown control '%s'", id);
 }
@@ -96,6 +111,52 @@ void mission_manual_input(void) {
         Manual = true;
         link_log('I', "manual control: hop timer off, %d s limit", MANUAL_MAX_MS / 1000);
     }
+}
+
+// Level trim: start, sample while parked, save
+static void calibration_update(uint8_t req) {
+    if (req == REQ_CALIBRATE) {
+        if (Mode != PARKING_MODE) {
+            link_log('W', "calibrate refused: mode %s", mode_name(Mode));
+            return;
+        }
+        Trim_roll = Trim_pitch = 0;  // measure the raw angles
+        OffsetCounter = 0;           // without this the gyro calibration would be skipped
+        Mode          = INIT_MODE;
+        Trim_count    = 0;
+        Trim_roll_sum = Trim_pitch_sum = 0;
+        link_log('I', "calibrating: keep it flat and still");
+        return;
+    }
+    if (!Trim_loaded && Mode == PARKING_MODE) {  // first time parked after boot
+        Trim_loaded = true;
+        Prefs.begin("stampfly", true);
+        Trim_roll  = Prefs.getFloat("trim_r", 0);
+        Trim_pitch = Prefs.getFloat("trim_p", 0);
+        Prefs.end();
+        link_log('I', "level trim loaded: roll %.1f, pitch %.1f deg", Trim_roll * RAD_TO_DEG, Trim_pitch * RAD_TO_DEG);
+    }
+    if (Trim_count < 0 || Mode != PARKING_MODE) return;
+    Trim_count++;
+    if (Trim_count <= TRIM_SETTLE_LOOPS) return;
+    Trim_roll_sum += Roll_angle;
+    Trim_pitch_sum += Pitch_angle;
+    if (Trim_count < TRIM_SETTLE_LOOPS + TRIM_SAMPLE_LOOPS) return;
+
+    float r = Trim_roll_sum / TRIM_SAMPLE_LOOPS, p = Trim_pitch_sum / TRIM_SAMPLE_LOOPS;
+    Trim_count = -1;
+    if (fabsf(r) * RAD_TO_DEG > TRIM_MAX_DEG || fabsf(p) * RAD_TO_DEG > TRIM_MAX_DEG) {
+        link_log('W', "calibrate failed: tilted %.1f / %.1f deg, put it on a flat surface", r * RAD_TO_DEG,
+                 p * RAD_TO_DEG);
+        return;
+    }
+    Trim_roll  = r;
+    Trim_pitch = p;
+    Prefs.begin("stampfly", false);
+    Prefs.putFloat("trim_r", r);
+    Prefs.putFloat("trim_p", p);
+    Prefs.end();
+    link_log('I', "calibrated: level trim roll %.1f, pitch %.1f deg (saved)", r * RAD_TO_DEG, p * RAD_TO_DEG);
 }
 
 static void center_sticks(void) {
@@ -147,6 +208,7 @@ void mission_update(void) {
     } else if (req == REQ_LAND) {
         link_log('I', "land ignored: mode %s", mode_name(Mode));
     }
+    calibration_update(req);
 
     // Sticks only steer while flying with a live link; landing and parking always see them centred
     if (Mode != FLIGHT_MODE || !rc_isconnected()) center_sticks();
@@ -169,7 +231,11 @@ void mission_update(void) {
     }
 
     if (Mode != Last_mode) {
-        link_log('I', "mode %s -> %s", Last_mode == 255 ? "-" : mode_name(Last_mode), mode_name(Mode));
+        // The stock code cuts the motors on its own when acceleration goes over 2 g (a jolt)
+        if (Mode == PARKING_MODE && (Last_mode == FLIGHT_MODE || Last_mode == AUTO_LANDING_MODE) && OverG_flag)
+            link_log('E', "motors cut: jolt over 2 g (stock over-G protection)");
+        link_log('I', "mode %s -> %s (alt %.2f m, bat %.2f V)", Last_mode == 255 ? "-" : mode_name(Last_mode),
+                 mode_name(Mode), (float)Altitude2, (float)Voltage);
         Last_mode = Mode;
     }
 }

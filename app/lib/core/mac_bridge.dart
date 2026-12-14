@@ -12,7 +12,7 @@ class MacBridge {
 
   static const serviceType = '_robolink._udp';
 
-  /// Name of the Mac bridge when one is found, else null.
+  /// Address of the Mac bridge when one is found, else null.
   final ValueNotifier<String?> connectedTo = ValueNotifier(null);
 
   nsd.Discovery? _discovery;
@@ -22,17 +22,20 @@ class MacBridge {
 
   Future<void> start() async {
     if (_discovery != null) return;
+    await _bind();
     try {
-      _socket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
       _discovery = await nsd.startDiscovery(serviceType, ipLookupType: nsd.IpLookupType.v4);
       _discovery!.addServiceListener((service, status) {
         if (status == nsd.ServiceStatus.found) {
-          final addr = service.addresses?.firstOrNull;
+          // macOS also advertises on peer-to-peer WiFi (AWDL) and loopback; those addresses
+          // are unreachable over normal WiFi, so only accept a regular LAN address.
+          final addr = _lanAddress(service.addresses);
           if (addr == null || service.port == null) return;
           _address = addr;
           _port = service.port;
-          connectedTo.value = service.host ?? addr.address;
-        } else if (status == nsd.ServiceStatus.lost && service.port == _port) {
+          connectedTo.value = addr.address;
+          send('app', 'event', {'text': 'bridge found at ${addr.address}:${service.port}'});
+        } else if (status == nsd.ServiceStatus.lost && _discovery!.services.isEmpty) {
           _address = null;
           connectedTo.value = null;
         }
@@ -42,10 +45,35 @@ class MacBridge {
     }
   }
 
+  /// iOS closes sockets of suspended apps; call when the app comes back to the foreground.
+  Future<void> resume() => _bind();
+
+  Future<void> _bind() async {
+    _socket?.close();
+    try {
+      _socket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+    } catch (e) {
+      _socket = null;
+      debugPrint('MacBridge: bind failed: $e');
+    }
+  }
+
+  static InternetAddress? _lanAddress(List<InternetAddress>? addrs) {
+    for (final a in addrs ?? const <InternetAddress>[]) {
+      if (a.type == InternetAddressType.IPv4 && !a.isLoopback && !a.isLinkLocal) return a;
+    }
+    return null;
+  }
+
   void send(String device, String type, Map<String, Object?> body) {
     final addr = _address, port = _port, socket = _socket;
     if (addr == null || port == null || socket == null) return;
     final msg = {'ts': DateTime.now().millisecondsSinceEpoch, 'dev': device, 'type': type, ...body};
-    socket.send(utf8.encode(jsonEncode(msg)), addr, port);
+    try {
+      socket.send(utf8.encode(jsonEncode(msg)), addr, port);
+    } catch (e) {
+      debugPrint('MacBridge: send failed, rebinding: $e');
+      _bind();
+    }
   }
 }

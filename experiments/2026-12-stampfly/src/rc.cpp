@@ -44,9 +44,9 @@
 #define LINK_TIMEOUT_MS 500  // no heartbeat for this long = link lost = auto land
 
 // Manual sticks "s:x,y,z", each -1..1 (x right, y forward, z up).
-// The flight code tilts 36 deg at Stick = 1, so 0.28 caps the tilt at about 10 deg.
-#define STICK_TILT_SCALE 0.28f
-#define STICK_CLIMB_SCALE 0.6f  // auto altitude: target moves 0.24 m/s at full stick
+// The flight code tilts 36 deg at Stick = 1, so 0.14 caps the tilt at about 5 deg (gentle, for first flights).
+#define STICK_TILT_SCALE 0.14f
+#define STICK_CLIMB_SCALE 0.35f  // auto altitude: target moves 0.14 m/s at full stick (stock dead band is 0.2)
 // STICK_ROLL_SIGN / STICK_PITCH_SIGN live in rc.hpp
 #define LOG_LINE_LEN    120
 #define LOG_QUEUE_LEN   24
@@ -72,7 +72,8 @@ static const char *MANIFEST =
     "\"controls\":["
     "{\"id\":\"takeoff\",\"label\":\"Hop\",\"kind\":\"tap\"},"
     "{\"id\":\"land\",\"label\":\"Land\",\"kind\":\"tap\",\"style\":\"warn\"},"
-    "{\"id\":\"kill\",\"label\":\"Kill\",\"kind\":\"hold\",\"style\":\"danger\"}]}";
+    "{\"id\":\"kill\",\"label\":\"Kill\",\"kind\":\"hold\",\"style\":\"danger\"},"
+    "{\"id\":\"calibrate\",\"label\":\"Calibrate\",\"kind\":\"tap\"}]}";
 
 void link_log(char level, const char *fmt, ...) {
     char line[LOG_LINE_LEN];
