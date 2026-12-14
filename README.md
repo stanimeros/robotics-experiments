@@ -8,7 +8,7 @@ Hands-on experiments with robotics hardware: microcontrollers, sensors, motors, 
   - **Hardware:** boards, parts, wiring (photo or diagram)
   - **Setup:** toolchain, libraries, how to flash/run
   - **Notes:** what worked, what didn't, next steps
-- `hardware.md` — inventory of the parts I own
+- `hardware.md` — inventory of the parts I own (local only, gitignored)
 - `app/` — iOS app (Flutter) that finds and controls the devices
 - `docs/robolink-protocol.md` — how devices talk to the app
 - `tools/robolink_bridge.py` — Mac listener that saves what the app sees to `logs/`
