@@ -2,8 +2,8 @@
 //
 // Hop: take off to P_alt, hold altitude, land by itself after CLIMB_MS + P_hover.
 // Manual: once the app sends a non-zero stick, the hop timer is off and MANUAL_MAX_MS caps the flight.
-// Calibrate (parked only): re-runs the gyro calibration, then measures how far "level" is off
-// and subtracts it from roll/pitch from then on (saved in flash, loaded at boot).
+// Hop always calibrates first, on the ground: re-runs the gyro calibration, then measures how far
+// "level" is off and subtracts it from roll/pitch. So hop only from flat ground.
 // Obstacle stop: forward stick is ignored when the front ToF sees something within FRONT_STOP_MM,
 // and the drone tilts back gently within FRONT_BACKOFF_MM. Front only: no sensors on the sides or back.
 // Failsafes, checked every loop (400 Hz):
@@ -12,7 +12,6 @@
 //   above CEILING_M, or battery low          -> automatic landing
 #include "mission.hpp"
 #include <Arduino.h>
-#include <Preferences.h>
 #include <math.h>
 #include "flight_control.hpp"
 #include "sensor.hpp"
@@ -22,7 +21,6 @@
 #define REQ_TAKEOFF 1
 #define REQ_LAND    2
 #define REQ_KILL    3
-#define REQ_CALIBRATE 4
 
 #define CLIMB_MS           3000
 #define TILT_KILL_DEG      60.0f
@@ -51,8 +49,7 @@ static uint8_t Last_mode         = 255;
 static volatile bool Manual      = false;
 static int Trim_count            = -1;  // -1 idle, else loops spent parked since calibration started
 static float Trim_roll_sum = 0, Trim_pitch_sum = 0;
-static bool Trim_loaded          = false;
-static Preferences Prefs;
+static bool Takeoff_pending      = false;  // Hop pressed: calibrating, takes off when done
 
 static const char *mode_name(uint8_t m) {
     switch (m) {
@@ -89,8 +86,6 @@ void mission_request(const char *id) {
         if (Request != REQ_KILL) Request = REQ_LAND;
     } else if (strcmp(id, "takeoff") == 0) {
         if (Request == REQ_NONE) Request = REQ_TAKEOFF;
-    } else if (strcmp(id, "calibrate") == 0) {
-        if (Request == REQ_NONE) Request = REQ_CALIBRATE;
     } else
         link_log('W', "unknown control '%s'", id);
 }
@@ -113,29 +108,27 @@ void mission_manual_input(void) {
     }
 }
 
-// Level trim: start, sample while parked, save
-static void calibration_update(uint8_t req) {
-    if (req == REQ_CALIBRATE) {
-        if (Mode != PARKING_MODE) {
-            link_log('W', "calibrate refused: mode %s", mode_name(Mode));
-            return;
-        }
-        Trim_roll = Trim_pitch = 0;  // measure the raw angles
-        OffsetCounter = 0;           // without this the gyro calibration would be skipped
-        Mode          = INIT_MODE;
-        Trim_count    = 0;
-        Trim_roll_sum = Trim_pitch_sum = 0;
-        link_log('I', "calibrating: keep it flat and still");
-        return;
-    }
-    if (!Trim_loaded && Mode == PARKING_MODE) {  // first time parked after boot
-        Trim_loaded = true;
-        Prefs.begin("stampfly", true);
-        Trim_roll  = Prefs.getFloat("trim_r", 0);
-        Trim_pitch = Prefs.getFloat("trim_p", 0);
-        Prefs.end();
-        link_log('I', "level trim loaded: roll %.1f, pitch %.1f deg", Trim_roll * RAD_TO_DEG, Trim_pitch * RAD_TO_DEG);
-    }
+static void start_flight(void) {
+    for (int i = 0; i < 20; i++) ahrs_reset();
+    Stick[AILERON] = Stick[ELEVATOR] = Stick[THROTTLE] = Stick[RUDDER] = 0;
+    Manual          = false;
+    Mode            = FLIGHT_MODE;
+    Alt_ref         = P_alt;
+    Flight_start_ms = millis();
+    link_log('I', "takeoff: hop to %.2f m, hover %.0f s", (float)P_alt, (float)P_hover);
+}
+
+static void start_calibration(void) {
+    Trim_roll = Trim_pitch = 0;  // measure the raw angles
+    OffsetCounter = 0;           // without this the gyro calibration would be skipped
+    Mode          = INIT_MODE;   // stock INIT -> CAL (gyro, 2 s) -> PARK
+    Trim_count    = 0;
+    Trim_roll_sum = Trim_pitch_sum = 0;
+    link_log('I', "calibrating before takeoff: keep it flat and still");
+}
+
+// Runs every loop: after the gyro calibration, samples the level trim while parked, then takes off
+static void calibration_update(void) {
     if (Trim_count < 0 || Mode != PARKING_MODE) return;
     Trim_count++;
     if (Trim_count <= TRIM_SETTLE_LOOPS) return;
@@ -146,17 +139,23 @@ static void calibration_update(uint8_t req) {
     float r = Trim_roll_sum / TRIM_SAMPLE_LOOPS, p = Trim_pitch_sum / TRIM_SAMPLE_LOOPS;
     Trim_count = -1;
     if (fabsf(r) * RAD_TO_DEG > TRIM_MAX_DEG || fabsf(p) * RAD_TO_DEG > TRIM_MAX_DEG) {
-        link_log('W', "calibrate failed: tilted %.1f / %.1f deg, put it on a flat surface", r * RAD_TO_DEG,
+        Takeoff_pending = false;
+        link_log('W', "takeoff cancelled: tilted %.1f / %.1f deg, put it on flat ground", r * RAD_TO_DEG,
                  p * RAD_TO_DEG);
         return;
     }
     Trim_roll  = r;
     Trim_pitch = p;
-    Prefs.begin("stampfly", false);
-    Prefs.putFloat("trim_r", r);
-    Prefs.putFloat("trim_p", p);
-    Prefs.end();
-    link_log('I', "calibrated: level trim roll %.1f, pitch %.1f deg (saved)", r * RAD_TO_DEG, p * RAD_TO_DEG);
+    link_log('I', "calibrated: level trim roll %.1f, pitch %.1f deg", r * RAD_TO_DEG, p * RAD_TO_DEG);
+
+    if (!Takeoff_pending) return;
+    Takeoff_pending = false;
+    if (!rc_isconnected())
+        link_log('W', "takeoff cancelled: no heartbeat");
+    else if (Voltage < MIN_TAKEOFF_VOLT)
+        link_log('W', "takeoff cancelled: battery %.2f V", (float)Voltage);
+    else
+        start_flight();
 }
 
 static void center_sticks(void) {
@@ -169,6 +168,14 @@ static void center_sticks(void) {
 void mission_update(void) {
     uint8_t req = __atomic_exchange_n(&Request, (uint8_t)REQ_NONE, __ATOMIC_SEQ_CST);
     bool airborne = (Mode == FLIGHT_MODE) || (Mode == AUTO_LANDING_MODE) || (Mode == FLIP_MODE);
+
+    // Land or kill while calibrating before a hop: cancel the takeoff, let the calibration finish
+    // (motors are off; interrupting the gyro calibration would leave it half done)
+    if (Takeoff_pending && (req == REQ_LAND || req == REQ_KILL)) {
+        Takeoff_pending = false;
+        req             = REQ_NONE;
+        link_log('W', "takeoff cancelled");
+    }
 
     if (req == REQ_KILL) {
         kill("kill command");
@@ -196,19 +203,16 @@ void mission_update(void) {
             link_log('W', "takeoff refused: battery %.2f V", (float)Voltage);
         else if (tilt_deg() > TILT_TAKEOFF_DEG)
             link_log('W', "takeoff refused: not level (%.0f deg)", tilt_deg());
+        else if (Takeoff_pending || Trim_count >= 0)
+            link_log('W', "takeoff refused: already calibrating");
         else {
-            for (int i = 0; i < 20; i++) ahrs_reset();
-            center_sticks();
-            Manual          = false;
-            Mode            = FLIGHT_MODE;
-            Alt_ref         = P_alt;
-            Flight_start_ms = millis();
-            link_log('I', "takeoff: hop to %.2f m, hover %.0f s", (float)P_alt, (float)P_hover);
+            Takeoff_pending = true;
+            start_calibration();
         }
     } else if (req == REQ_LAND) {
         link_log('I', "land ignored: mode %s", mode_name(Mode));
     }
-    calibration_update(req);
+    calibration_update();
 
     // Sticks only steer while flying with a live link; landing and parking always see them centred
     if (Mode != FLIGHT_MODE || !rc_isconnected()) center_sticks();
@@ -244,7 +248,7 @@ int mission_telemetry(char *buf, size_t len) {
     bool flying = (Mode == FLIGHT_MODE) || (Mode == AUTO_LANDING_MODE);
     float ft    = flying ? (millis() - Flight_start_ms) / 1000.0f : 0.0f;
     int n = snprintf(buf, len, "mode=%s;alt=%.3f;ref=%.2f;bat=%.2f;roll=%.1f;pitch=%.1f;yaw=%.1f;front=%d;ft=%.1f;link=%d",
-                     mode_name(Mode), (float)Altitude2, flying ? (float)Alt_ref : (float)P_alt, (float)Voltage,
+                     Takeoff_pending ? "PREP" : mode_name(Mode), (float)Altitude2, flying ? (float)Alt_ref : (float)P_alt, (float)Voltage,
                      Roll_angle * (float)RAD_TO_DEG, Pitch_angle * (float)RAD_TO_DEG, Yaw_angle * (float)RAD_TO_DEG,
                      (int)Front_mm, ft, (int)rc_isconnected());
     return n < (int)len ? n : (int)len - 1;

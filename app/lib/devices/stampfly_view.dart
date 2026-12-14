@@ -50,15 +50,6 @@ class StampFlyView extends StatelessWidget {
             ],
           ),
         ),
-        const SizedBox(height: 12),
-        // Re-runs the gyro calibration and measures the level trim (parked, on a flat surface)
-        GlowButton(
-          label: mode == 'CAL' ? 'Calibrating…' : 'Calibrate level',
-          icon: Icons.straighten,
-          color: Hud.violet,
-          height: 44,
-          onPressed: connected && mode == 'PARK' ? () => d.control('calibrate') : null,
-        ),
         const Spacer(),
         EventTicker(device: d),
         const SizedBox(height: 8),
@@ -134,6 +125,7 @@ class StampFlyView extends StatelessWidget {
       'FLY' => ('FLYING', Hud.cyan),
       'LAND' => ('LANDING', Hud.amber),
       'CAL' || 'INIT' => ('CALIBRATING', Hud.violet),
+      'PREP' => ('PREPARING', Hud.violet), // calibrating on the ground before a hop
       _ => (mode, Hud.text),
     };
   }

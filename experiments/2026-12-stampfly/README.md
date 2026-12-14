@@ -14,7 +14,7 @@ Based on [m5stack/M5StampFly](https://github.com/m5stack/M5StampFly) (MIT, origi
 ## Behaviour
 | Trigger | Result |
 |---|---|
-| **Hop** in the app | Takes off to 0.30 m, hovers 5 s, lands by itself |
+| **Hop** in the app | Calibrates first on the ground (about 3.5 s, app shows PREPARING: keep it flat and still), then spins up (about 2.5 s), takes off to 0.30 m, hovers 5 s, lands by itself. Land or Kill during PREPARING cancels the takeoff |
 | **Land** | Auto landing (descends about 0.15 m/s) |
 | **Kill** (hold) | Motors off immediately |
 | **Drag pad** / **▲ ▼** while flying | Tilts up to about 5° toward the drag (gentle mode); ▲ ▼ move the target height (max 1.0 m). Release = level and hover (it will drift: no position hold yet). The first stick input turns the hop timer off; flights are then capped at 60 s |
@@ -27,7 +27,8 @@ Based on [m5stack/M5StampFly](https://github.com/m5stack/M5StampFly) (MIT, origi
 Takeoff is refused unless the drone is parked, the app is connected, the battery is at least 3.7 V, and the drone is level.
 
 ## Setup
-- **Flash:** unplug the battery, connect USB-C, then `pio run -t upload` in this folder. The port shows up as `/dev/cu.usbmodem*`.
+- **Flash over USB:** unplug the battery, connect USB-C, then `pio run -t upload` in this folder. The port shows up as `/dev/cu.usbmodem*`.
+- **Flash over WiFi (OTA):** put your WiFi name and password in `src/secrets.h` (gitignored, template in `src/secrets.example.h`) and flash once over USB. After that, with the drone on battery, parked, and the Mac on the same WiFi: `pio run -e ota -t upload`. The app shows "OTA ready at stampfly.local" when it joins the WiFi. macOS may ask to allow incoming connections for Python: allow it.
 - **Restore stock firmware:** see `../../firmware-backups/README.md`.
 - **App:** `cd app && flutter run` on the iPhone. The scan list also has a **Simulated StampFly** for testing the UI without the drone.
 - **Logs for analysis:** `python3 tools/robolink_bridge.py` on the Mac. The app finds it over WiFi and the logs land in `logs/`.

@@ -19,7 +19,9 @@ void main() {
     expect(sim.telemetry['mode'], 'PARK');
 
     await sim.control('takeoff');
-    await tester.pump(const Duration(seconds: 2));
+    await tester.pump(const Duration(seconds: 1));
+    expect(sim.telemetry['mode'], 'PREP'); // calibrates first
+    await tester.pump(const Duration(seconds: 5));
     expect(sim.telemetry['mode'], 'FLY');
     expect(sim.num('alt')!, greaterThan(0.2));
 
@@ -27,7 +29,7 @@ void main() {
     expect(sim.telemetry['mode'], 'PARK');
 
     await sim.control('takeoff');
-    await tester.pump(const Duration(seconds: 1));
+    await tester.pump(const Duration(seconds: 5));
     await sim.control('kill');
     await tester.pump(const Duration(milliseconds: 200));
     expect(sim.telemetry['mode'], 'PARK');
@@ -45,7 +47,7 @@ void main() {
     await tester.pump(const Duration(seconds: 3));
 
     await sim.control('takeoff');
-    await tester.pump(const Duration(seconds: 1));
+    await tester.pump(const Duration(seconds: 5));
     sim.setSticks(z: 1);
     await tester.pump(const Duration(seconds: 1));
     sim.setSticks(z: 0);

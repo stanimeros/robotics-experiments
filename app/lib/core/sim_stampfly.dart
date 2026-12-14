@@ -47,6 +47,17 @@ class SimulatedStampFly extends RoboLinkDevice {
     switch (_mode) {
       case 'CAL':
         if (_modeTime > 2) _setMode('PARK');
+      case 'PREP': // calibration before a hop, about 3.5 s
+        if (_modeTime > 3.5) {
+          _log('I', 'calibrated: level trim roll 0.4, pitch -0.7 deg');
+          _log('I', 'takeoff: hop to 0.30 m, hover 5 s');
+          _flightTime = 0;
+          _ref = 0.30;
+          _manual = false;
+          _pos = 0;
+          _blocked = false;
+          _setMode('FLY');
+        }
       case 'FLY':
         _flightTime += dt;
         if (!_manual && (stickX != 0 || stickY != 0 || stickZ != 0)) {
@@ -101,22 +112,14 @@ class SimulatedStampFly extends RoboLinkDevice {
   Future<void> send(String text) async {
     switch (text) {
       case 'c:takeoff' when _mode == 'PARK':
-        _log('I', 'takeoff: hop to 0.30 m, hover 5 s');
-        _flightTime = 0;
-        _ref = 0.30;
-        _manual = false;
-        _pos = 0;
-        _blocked = false;
-        _setMode('FLY');
+        _log('I', 'calibrating before takeoff: keep it flat and still');
+        _setMode('PREP');
+      case 'c:kill' || 'c:land' when _mode == 'PREP':
+        _log('W', 'takeoff cancelled');
+        _setMode('PARK');
       case 'c:land' when _mode == 'FLY':
         _log('W', 'auto land: land command');
         _setMode('LAND');
-      case 'c:calibrate' when _mode == 'PARK':
-        _log('I', 'calibrating: keep it flat and still');
-        _setMode('CAL');
-        Future<void>.delayed(const Duration(milliseconds: 2600), () {
-          if (_mode == 'PARK') _log('I', 'calibrated: level trim roll 0.4, pitch -0.7 deg (saved)');
-        });
       case 'c:kill':
         if (_mode == 'PARK' && _modeTime < 0.5) return; // repeats of the same kill
         _log('E', 'KILL: kill command');

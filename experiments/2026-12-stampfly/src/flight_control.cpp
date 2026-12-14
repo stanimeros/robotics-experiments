@@ -46,6 +46,7 @@
 #include "button.hpp"
 #include "buzzer.h"
 #include "mission.hpp"
+#include "ota.hpp"
 
 // モータPWM出力Pinのアサイン
 // Motor PWM Pin
@@ -269,6 +270,9 @@ void init_copter(void) {
 
     // Initilize Radio control
     rc_init();
+
+    // Firmware updates over WiFi (only if src/secrets.h exists)
+    ota_init();
 
     // 割り込み設定
     // Initialize intrupt
