@@ -27,3 +27,4 @@ Every purchase maps to one of these. Before buying anything, ask: which project 
 | Folder | What |
 |---|---|
 | [2026-12-stampfly](experiments/2026-12-stampfly/) | Autonomous hop over BLE, with a kill switch in the app |
+| [2026-12-matrix-guard](experiments/2026-12-matrix-guard/) | Motion guard: PIR, servo and temperature on the 8x8 LED matrix |
