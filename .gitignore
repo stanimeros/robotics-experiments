@@ -10,7 +10,7 @@ node_modules/
 .env
 secrets.h
 
-# RoboLink bridge logs
+# Flight logs (black box pulls)
 logs/
 
 # Kept local only: order numbers, device MAC, firmware dumps

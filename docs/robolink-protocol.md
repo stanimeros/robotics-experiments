@@ -3,7 +3,8 @@
 How every device in this repo (drone, Matrix, arm, camera, ...) talks to the phone app (`app/`). A new device only has to implement this; the app finds it, reads what it can do, and draws its controls. A device can also get a hand-made screen in the app (`app/lib/devices/registry.dart`); without one it gets the generic screen built from its manifest.
 
 ```
-device  <--BLE-->  iPhone app  --UDP over WiFi-->  Mac bridge (tools/robolink_bridge.py)  -->  logs/*.jsonl
+device  <--BLE-->  iPhone app        (control and live telemetry)
+device  --WiFi-->  Mac                (firmware updates, StampFly black box: tools/pull_blackbox.py)
 ```
 
 ## BLE GATT
@@ -46,18 +47,3 @@ Advertised name: `<Type>-<last 4 hex of MAC>`, e.g. `StampFly-1A2B`.
 | `c:<id>` | Run control `<id>` from the manifest, e.g. `c:land` |
 | `s:<x>,<y>,<z>` | Manual sticks, each -1..1: x right, y forward, z up. Only if the manifest has `"sticks": true`. Sent instead of `hb`, so it is also the heartbeat |
 | `p:<key>=<value>` | Set param, e.g. `p:alt=0.4` |
-
-## Mac bridge (UDP)
-
-The Mac runs `tools/robolink_bridge.py`, which advertises Bonjour service `_robolink._udp` on port 47800. The app finds it and sends one JSON object per datagram:
-
-```json
-{"ts": 1765700000123, "dev": "StampFly-1A2B", "type": "telem|log|event|cmd", ...}
-```
-
-- `telem`: `{"data": {"alt": "0.312", ...}}`
-- `log`: `{"level": "W", "text": "auto land: link lost"}` (from the device)
-- `event`: `{"text": "connected"}` (from the app)
-- `cmd`: `{"text": "c:takeoff"}` (what the app sent)
-
-The bridge appends them to `logs/robolink-YYYY-MM-DD.jsonl`. It is read-only: nothing flows from the Mac to the device.

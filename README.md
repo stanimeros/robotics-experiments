@@ -11,7 +11,6 @@ Hands-on experiments with robotics hardware: microcontrollers, sensors, motors, 
 - `hardware.md` — inventory of the parts I own (local only, gitignored)
 - `app/` — iOS app (Flutter) that finds and controls the devices
 - `docs/robolink-protocol.md` — how devices talk to the app
-- `tools/robolink_bridge.py` — Mac listener that saves what the app sees to `logs/`
 - `tools/pull_blackbox.py` — pulls the StampFly black box (flights stored on the drone) over WiFi into `logs/blackbox/`
 
 ## Roadmap

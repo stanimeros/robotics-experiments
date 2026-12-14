@@ -58,7 +58,8 @@
 #define ALT_REF_MAX (1.8)
 // Up/down stops moving the altitude target once it is this far from the real altitude, so the drone
 // stops within about this distance when you let go instead of chasing a target far ahead.
-#define ALT_REF_LEAD (0.15f)
+// The lead also caps the climb speed at ALT_REF_LEAD * alt_kp (0.25 * 0.8 = 0.2 m/s, matching the buttons).
+#define ALT_REF_LEAD (0.25f)
 
 #define RNAGE0FLAG_MAX (20)
 

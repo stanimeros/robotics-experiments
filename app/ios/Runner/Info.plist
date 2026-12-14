@@ -68,11 +68,5 @@
 	</array>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>Connects to your robots over Bluetooth to control them.</string>
-	<key>NSLocalNetworkUsageDescription</key>
-	<string>Sends robot telemetry to the RoboLink bridge on your Mac.</string>
-	<key>NSBonjourServices</key>
-	<array>
-		<string>_robolink._udp</string>
-	</array>
 </dict>
 </plist>

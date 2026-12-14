@@ -31,7 +31,7 @@ Takeoff is refused unless the drone is parked, the app is connected, the battery
 - **Flash over WiFi (OTA):** put your WiFi name and password in `src/secrets.h` (gitignored, template in `src/secrets.example.h`) and flash once over USB. After that, with the drone on battery, parked, and the Mac on the same WiFi: `pio run -e ota -t upload`. The app shows "OTA ready at stampfly.local" when it joins the WiFi. macOS may ask to allow incoming connections for Python: allow it.
 - **Restore stock firmware:** see `../../firmware-backups/README.md`.
 - **App:** `cd app && flutter run` on the iPhone. The scan list also has a **Simulated StampFly** for testing the UI without the drone.
-- **Logs for analysis:** `python3 tools/robolink_bridge.py` on the Mac. The app finds it over WiFi and the logs land in `logs/`.
+- **Logs for analysis:** the drone records each flight (black box, `src/blackbox.cpp`) and keeps about 10 in flash. With it parked and on WiFi, `python3 tools/pull_blackbox.py` on the Mac pulls them into `logs/blackbox/` as CSV.
 
 ## Safety
 - First tests: **props off**. Then props on, on a short cord tied under the body to something heavy.

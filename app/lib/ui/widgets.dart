@@ -276,59 +276,6 @@ class _HoldButtonState extends State<HoldButton> with SingleTickerProviderStateM
   }
 }
 
-/// Small pill with a pulsing dot.
-class StatusPill extends StatefulWidget {
-  const StatusPill({super.key, required this.label, required this.color, this.pulse = true});
-  final String label;
-  final Color color;
-  final bool pulse;
-
-  @override
-  State<StatusPill> createState() => _StatusPillState();
-}
-
-class _StatusPillState extends State<StatusPill> with SingleTickerProviderStateMixin {
-  late final AnimationController _c =
-      AnimationController(vsync: this, duration: const Duration(milliseconds: 1200))..repeat(reverse: true);
-
-  @override
-  void dispose() {
-    _c.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-      decoration: BoxDecoration(
-        color: widget.color.withValues(alpha: 0.1),
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: widget.color.withValues(alpha: 0.5)),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          FadeTransition(
-            opacity: widget.pulse ? Tween(begin: 0.3, end: 1.0).animate(_c) : const AlwaysStoppedAnimation(1),
-            child: Container(
-              width: 7,
-              height: 7,
-              decoration: BoxDecoration(
-                color: widget.color,
-                shape: BoxShape.circle,
-                boxShadow: [BoxShadow(color: widget.color, blurRadius: 6)],
-              ),
-            ),
-          ),
-          const SizedBox(width: 7),
-          Text(widget.label.toUpperCase(), style: Hud.label(widget.color).copyWith(fontSize: 10)),
-        ],
-      ),
-    );
-  }
-}
-
 /// Round drag pad. Reports the knob offset as x (right) and y (forward = up on screen), each -1..1.
 /// Springs back to the centre and reports (0, 0) on release.
 class DragPad extends StatefulWidget {

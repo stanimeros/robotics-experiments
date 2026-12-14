@@ -4,7 +4,6 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:universal_ble/universal_ble.dart';
 
-import 'core/mac_bridge.dart';
 import 'core/protocol.dart';
 import 'core/robolink_device.dart';
 import 'core/sim_drone.dart';
@@ -15,8 +14,6 @@ import 'ui/widgets.dart';
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
-  MacBridge.instance.start();
-  AppLifecycleListener(onResume: MacBridge.instance.resume);
   runApp(const MissionControlApp());
 }
 
@@ -32,7 +29,7 @@ class MissionControlApp extends StatelessWidget {
       );
 }
 
-/// Top bar shared by both screens: title on the left, Mac bridge status on the right.
+/// Top bar shared by both screens: back button and title.
 class _TopBar extends StatelessWidget {
   const _TopBar({required this.title, this.onBack});
   final String title;
@@ -45,11 +42,6 @@ class _TopBar extends StatelessWidget {
         if (onBack != null)
           IconButton(onPressed: onBack, icon: const Icon(Icons.chevron_left, color: Hud.cyan, size: 28)),
         Expanded(child: Text(title, style: Hud.label(Hud.text).copyWith(fontSize: 14, letterSpacing: 3))),
-        ValueListenableBuilder(
-          valueListenable: MacBridge.instance.connectedTo,
-          builder: (context, mac, _) =>
-              StatusPill(label: mac != null ? 'Mac' : 'No Mac', color: mac != null ? Hud.violet : Hud.dim, pulse: mac != null),
-        ),
       ],
     );
   }

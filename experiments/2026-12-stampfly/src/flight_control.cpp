@@ -104,13 +104,15 @@ const float Pitch_angle_td  = 0.04f;
 const float Pitch_angle_eta = 0.125f;
 
 // Altitude control PID gain
-const float alt_kp     = 0.5f;   // was 0.38: 18 cm low only added 1% thrust, 2 s to recover (black box 2026-12-14)
+// alt_kp turns height error into a climb/sink speed: 0.8 = 18 cm low asks for 0.14 m/s back up.
+// Stock 0.38 asked for only 7 cm/s, so the drone sank and took 2 s to recover (black box 2026-12-14).
+const float alt_kp     = 0.8f;
 const float alt_ti     = 10.0f;  // 200.0//soso 10.0
 const float alt_td     = 0.5f;   // 0.5//soso 0.5
 const float alt_eta    = 0.125f;
 const float alt_period = 0.0333;
 
-const float z_dot_kp  = 0.12f;  // was 0.08, raised with alt_kp (+50%); back off if altitude starts to bob
+const float z_dot_kp  = 0.12f;  // stock 0.08; see voltage_scale(). Lower it if the height bobs
 const float z_dot_ti  = 0.95f;  // 500.0//soso 0.95
 const float z_dot_td  = 0.08f;  // 0.15//1.0//soso 0.08
 const float z_dot_eta = 0.125f;
@@ -607,6 +609,20 @@ void control_init(void) {
 }
 ///////////////////////////////////////////////////////////////////
 
+// The same duty change moves the drone more on a full battery than on an empty one (about in proportion
+// to the voltage, since hover duty x voltage stays roughly constant). Scale the control corrections by
+// BATTERY_VOLTAGE / measured voltage so the PID gains act the same at 4.2 V and at 3.4 V.
+// Hover thrust itself is already compensated by get_trim_duty(Voltage).
+static float voltage_scale(void) {
+    static float v = 0.0f;
+    float now = Voltage;
+    if (v < 1.0f)
+        v = now;
+    else
+        v += (now - v) * 0.01f;  // about 0.25 s at 400 Hz: follows the sag under load, not the noise
+    return constrain(BATTERY_VOLTAGE / v, 0.85f, 1.2f);
+}
+
 float get_trim_duty(float voltage) {
     return -0.2448f * voltage + 1.5892f;
 }
@@ -879,17 +895,19 @@ void rate_control(void) {
         Pitch_rate_command = q_pid.update(q_err, Interval_time);
         Yaw_rate_command   = r_pid.update(r_err, Interval_time);
 
+        const float vk = voltage_scale();
+
         // Altutude Control
         if (Alt_flag == 1 && Flip_flag == 0) {
             z_dot_err      = Z_dot_ref - Alt_velocity;
             Thrust_command = Thrust_filtered.update(
-                (Thrust0 + z_dot_pid.update(z_dot_err, Interval_time)) * BATTERY_VOLTAGE, Interval_time);
+                (Thrust0 + vk * z_dot_pid.update(z_dot_err, Interval_time)) * BATTERY_VOLTAGE, Interval_time);
             if (Thrust_command / BATTERY_VOLTAGE > Thrust0 * 1.15f) Thrust_command = BATTERY_VOLTAGE * Thrust0 * 1.15f;
             if (Thrust_command / BATTERY_VOLTAGE < Thrust0 * 0.85f) Thrust_command = BATTERY_VOLTAGE * Thrust0 * 0.85f;
         } else if (Mode == AUTO_LANDING_MODE) {
             z_dot_err      = -0.15 - Alt_velocity;
             Thrust_command = Thrust_filtered.update(
-                (Thrust0 + z_dot_pid.update(z_dot_err, Interval_time)) * BATTERY_VOLTAGE, Interval_time);
+                (Thrust0 + vk * z_dot_pid.update(z_dot_err, Interval_time)) * BATTERY_VOLTAGE, Interval_time);
             // if (Thrust_command/BATTERY_VOLTAGE > Thrust0*1.1f ) Thrust_command = BATTERY_VOLTAGE*Thrust0*1.1f;
             // if (Thrust_command/BATTERY_VOLTAGE < Thrust0*0.9f ) Thrust_command = BATTERY_VOLTAGE*Thrust0*0.9f;
         }
@@ -897,16 +915,16 @@ void rate_control(void) {
         // Motor Control
         // 正規化Duty
         FrontRight_motor_duty = Duty_fr.update(
-            (Thrust_command + (-Roll_rate_command + Pitch_rate_command + Yaw_rate_command) * 0.25f) / BATTERY_VOLTAGE,
+            (Thrust_command + vk * (-Roll_rate_command + Pitch_rate_command + Yaw_rate_command) * 0.25f) / BATTERY_VOLTAGE,
             Interval_time);
         FrontLeft_motor_duty = Duty_fl.update(
-            (Thrust_command + (Roll_rate_command + Pitch_rate_command - Yaw_rate_command) * 0.25f) / BATTERY_VOLTAGE,
+            (Thrust_command + vk * (Roll_rate_command + Pitch_rate_command - Yaw_rate_command) * 0.25f) / BATTERY_VOLTAGE,
             Interval_time);
         RearRight_motor_duty = Duty_rr.update(
-            (Thrust_command + (-Roll_rate_command - Pitch_rate_command - Yaw_rate_command) * 0.25f) / BATTERY_VOLTAGE,
+            (Thrust_command + vk * (-Roll_rate_command - Pitch_rate_command - Yaw_rate_command) * 0.25f) / BATTERY_VOLTAGE,
             Interval_time);
         RearLeft_motor_duty = Duty_rl.update(
-            (Thrust_command + (Roll_rate_command - Pitch_rate_command + Yaw_rate_command) * 0.25f) / BATTERY_VOLTAGE,
+            (Thrust_command + vk * (Roll_rate_command - Pitch_rate_command + Yaw_rate_command) * 0.25f) / BATTERY_VOLTAGE,
             Interval_time);
 
         const float minimum_duty = 0.0f;

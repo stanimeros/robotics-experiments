@@ -6,7 +6,6 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:universal_ble/universal_ble.dart';
 
-import 'mac_bridge.dart';
 import 'protocol.dart';
 
 enum LinkState { connecting, connected, reconnecting, disconnected }
@@ -22,7 +21,6 @@ abstract class RoboLinkDevice extends ChangeNotifier {
   DateTime? lastTelemetry;
   final List<DeviceEvent> events = [];
 
-  final _bridge = MacBridge.instance;
   bool _disposed = false;
 
   /// Telemetry is fresh if it arrived in the last second.
@@ -54,7 +52,6 @@ abstract class RoboLinkDevice extends ChangeNotifier {
 
   /// Run a control from the manifest. Kill is sent three times: it is idempotent and must get through.
   Future<void> control(String id) async {
-    _bridge.send(name, 'cmd', {'text': 'c:$id'});
     for (var i = 0; i < (id == 'kill' ? 3 : 1); i++) {
       await send('c:$id');
     }
@@ -64,7 +61,6 @@ abstract class RoboLinkDevice extends ChangeNotifier {
   void receiveTelemetry(Map<String, String> data) {
     telemetry = data;
     lastTelemetry = DateTime.now();
-    _bridge.send(name, 'telem', {'data': data});
     notifyListeners();
   }
 
@@ -72,7 +68,6 @@ abstract class RoboLinkDevice extends ChangeNotifier {
   void receiveEvent(DeviceEvent e) {
     events.insert(0, e);
     if (events.length > 50) events.removeLast();
-    _bridge.send(name, 'log', {'level': e.levelCode, 'text': e.text});
     notifyListeners();
   }
 
@@ -81,7 +76,6 @@ abstract class RoboLinkDevice extends ChangeNotifier {
   void appEvent(String text) {
     events.insert(0, DeviceEvent(DateTime.now(), LogLevel.info, text));
     if (events.length > 50) events.removeLast();
-    _bridge.send(name, 'event', {'text': text});
     notifyListeners();
   }
 
