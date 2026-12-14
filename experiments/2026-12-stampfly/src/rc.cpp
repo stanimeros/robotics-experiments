@@ -45,11 +45,11 @@
 #define LINK_TIMEOUT_MS 500  // no heartbeat for this long = link lost = auto land
 
 // Manual sticks "s:x,y,z", each -1..1 (x right, y forward, z up).
-// The flight code commands 0.5*pi*0.4 = 0.63 rad (36 deg) of tilt at Stick = 1. With 0.26 a full stick asks
-// for 9.4 deg (flights reached only 4-5 deg). Expo: half the curve is cubic, so small inputs stay fine
-// (half stick asks for 2.8 deg) and full stick has authority to stop a drift. Was linear 0.14 (3.2 deg at full): too slow to react, so you pushed harder
-// and then overshot.
-#define STICK_TILT_SCALE 0.26f
+// Stick feel: the one knob. The flight code tilts 36 deg at Stick = 1, so 0.32 asks for 11.5 deg at full
+// stick and 3.6 deg at half (expo: half the curve is cubic, so small inputs stay gentle). The drone reaches
+// about 60% of that while moving. Raise for harder, lower for softer.
+// Tried: 0.14 too slow to react; 0.26 could not stop a sideways drift (black box flight 4, 2026-12-14).
+#define STICK_TILT_SCALE 0.32f
 #define STICK_EXPO       0.5f
 // Auto altitude: the target moves 0.4 m/s * Stick, so 0.5 = 0.2 m/s on the up/down buttons
 // (keep it above the stock 0.2 dead band). How far the target may run ahead: ALT_REF_LEAD.
