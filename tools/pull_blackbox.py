@@ -9,7 +9,7 @@ Flights already pulled are skipped. Standard library only.
     python3 tools/pull_blackbox.py --host 192.168.1.42
     python3 tools/pull_blackbox.py --decode FILE   # re-decode a saved .bin
 
-Per flight: flight-NNNN.bin (raw), flight-NNNN.csv (50 Hz samples), flight-NNNN-events.txt (log lines).
+Per flight: flight-NNNN.bin (raw), flight-NNNN.csv (25 Hz samples), flight-NNNN-events.txt (log lines).
 Format: experiments/2026-12-stampfly/src/blackbox.cpp.
 """
 import argparse

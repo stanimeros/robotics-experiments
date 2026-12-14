@@ -5,7 +5,7 @@
 #include <stdbool.h>
 
 void blackbox_init(void);
-void blackbox_sample(void);               // call from the 400 Hz loop; records every 8th call (50 Hz)
+void blackbox_sample(void);               // call from the 400 Hz loop; records every 16th call (25 Hz)
 void blackbox_event(const char *line);    // log line ("W|text"), kept with the flight
 bool blackbox_busy(void);                 // true while a flight is being written to flash
 

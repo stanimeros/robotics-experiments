@@ -45,9 +45,9 @@
 #define LINK_TIMEOUT_MS 500  // no heartbeat for this long = link lost = auto land
 
 // Manual sticks "s:x,y,z", each -1..1 (x right, y forward, z up).
-// The flight code commands 0.4 rad (23 deg) of tilt at Stick = 1. With 0.26 a full stick tilts 6 deg.
-// Expo: half the curve is cubic, so small inputs stay fine (half stick = 1.9 deg) and full stick has
-// authority to stop a drift. Was linear 0.14 (3.2 deg at full): too slow to react, so you pushed harder
+// The flight code commands 0.5*pi*0.4 = 0.63 rad (36 deg) of tilt at Stick = 1. With 0.26 a full stick asks
+// for 9.4 deg (flights reached only 4-5 deg). Expo: half the curve is cubic, so small inputs stay fine
+// (half stick asks for 2.8 deg) and full stick has authority to stop a drift. Was linear 0.14 (3.2 deg at full): too slow to react, so you pushed harder
 // and then overshot.
 #define STICK_TILT_SCALE 0.26f
 #define STICK_EXPO       0.5f

@@ -104,13 +104,13 @@ const float Pitch_angle_td  = 0.04f;
 const float Pitch_angle_eta = 0.125f;
 
 // Altitude control PID gain
-const float alt_kp     = 0.38f;  // 5.0//soso 0.5
+const float alt_kp     = 0.5f;   // was 0.38: 18 cm low only added 1% thrust, 2 s to recover (black box 2026-12-14)
 const float alt_ti     = 10.0f;  // 200.0//soso 10.0
 const float alt_td     = 0.5f;   // 0.5//soso 0.5
 const float alt_eta    = 0.125f;
 const float alt_period = 0.0333;
 
-const float z_dot_kp  = 0.08f;  // 0.35//soso 0.1
+const float z_dot_kp  = 0.12f;  // was 0.08, raised with alt_kp (+50%); back off if altitude starts to bob
 const float z_dot_ti  = 0.95f;  // 500.0//soso 0.95
 const float z_dot_td  = 0.08f;  // 0.15//1.0//soso 0.08
 const float z_dot_eta = 0.125f;

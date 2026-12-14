@@ -1,6 +1,6 @@
 // Black box flight recorder.
 //
-// The 400 Hz loop records a 32-byte sample at 50 Hz into a RAM ring, always. Log lines go to a
+// The 400 Hz loop records a 32-byte sample at 25 Hz into a RAM ring, always. Log lines go to a
 // second ring. Each flight (from 5 s before takeoff to 2 s after it ends) is saved to the flash
 // "spiffs" partition, which this firmware does not use otherwise. Saving happens only on the
 // ground: writing flash stalls both CPU cores, which the flight loop must never see. Takeoff is
@@ -18,7 +18,7 @@
 #include "rc.hpp"
 #include "sensor.hpp"
 
-#define SAMPLE_DIVIDER 8      // 400 Hz / 8 = 50 Hz
+#define SAMPLE_DIVIDER 16     // 400 Hz / 16 = 25 Hz: about 60 s fits in RAM (the manual flight limit)
 #define SAMPLE_HZ      (400 / SAMPLE_DIVIDER)
 #define PREROLL_S      5      // keep this much from before takeoff (covers the calibration)
 #define TAIL_MS        2000   // and this much after the flight ends
