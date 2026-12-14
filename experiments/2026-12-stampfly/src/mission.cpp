@@ -16,6 +16,7 @@
 #include "flight_control.hpp"
 #include "sensor.hpp"
 #include "rc.hpp"
+#include "blackbox.hpp"
 
 #define REQ_NONE    0
 #define REQ_TAKEOFF 1
@@ -204,6 +205,8 @@ void mission_update(void) {
         // is what fixes it. calibration_update() refuses takeoff if it is really tilted (TRIM_MAX_DEG).
         else if (Takeoff_pending || Trim_count >= 0)
             link_log('W', "takeoff refused: already calibrating");
+        else if (blackbox_busy())
+            link_log('W', "takeoff refused: black box is saving or sending, try again in a moment");
         else {
             Takeoff_pending = true;
             start_calibration();

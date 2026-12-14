@@ -47,6 +47,7 @@
 #include "buzzer.h"
 #include "mission.hpp"
 #include "ota.hpp"
+#include "blackbox.hpp"
 
 // モータPWM出力Pinのアサイン
 // Motor PWM Pin
@@ -274,6 +275,9 @@ void init_copter(void) {
     // Firmware updates over WiFi (only if src/secrets.h exists)
     ota_init();
 
+    // Flight recorder, after BLE and WiFi have taken their memory
+    blackbox_init();
+
     // 割り込み設定
     // Initialize intrupt
     timer = timerBegin(0, 80, true);
@@ -311,6 +315,7 @@ void loop_400Hz(void) {
 
     // Mission requests (BLE) and failsafes
     mission_update();
+    blackbox_sample();
 
     // LED Drive
     led_drive();
@@ -665,7 +670,9 @@ void get_command(void) {
 
         // Get Altitude ref
         if ((-0.2 < thlo) && (thlo < 0.2)) thlo = 0.0f;  // 不感帯
-        Alt_ref = Alt_ref + thlo * 0.001;
+        // Do not let the target run ahead of the drone (it never snaps back, so a hop climb is untouched)
+        if ((thlo > 0 && Alt_ref < Altitude2 + ALT_REF_LEAD) || (thlo < 0 && Alt_ref > Altitude2 - ALT_REF_LEAD))
+            Alt_ref = Alt_ref + thlo * 0.001;
         if (Alt_ref > ALT_REF_MAX) Alt_ref = ALT_REF_MAX;
         if (Alt_ref < ALT_REF_MIN) Alt_ref = ALT_REF_MIN;
         if ((Range0flag > OladRange0flag) || (Range0flag == RNAGE0FLAG_MAX)) {

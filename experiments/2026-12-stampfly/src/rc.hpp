@@ -73,11 +73,14 @@ uint8_t telemetry_send(uint8_t* data, uint16_t datalen);
 void send_peer_info(void);
 void link_log(char level, const char* fmt, ...);
 
+#define FW_VERSION "0.3.0"  // shown in the app manifest and stored with each black box flight
+
 // Flip a sign if the drone moves the wrong way on the first tethered test
 #define STICK_ROLL_SIGN  1.0f
 #define STICK_PITCH_SIGN -1.0f  // flipped 2026-12-14: forward stick flew it backwards
 
 extern volatile float Stick[16];
+extern volatile float Stick_input[3];  // last pilot sticks from the app, each -1..1 (x, y, z)
 extern volatile uint8_t Rc_err_flag;
 extern volatile uint8_t MyMacAddr[6];
 extern volatile uint8_t Recv_MAC[3];

@@ -56,6 +56,9 @@
 #define ALT_LIMIT   (2.0)
 #define ALT_REF_MIN (0.05)
 #define ALT_REF_MAX (1.8)
+// Up/down stops moving the altitude target once it is this far from the real altitude, so the drone
+// stops within about this distance when you let go instead of chasing a target far ahead.
+#define ALT_REF_LEAD (0.15f)
 
 #define RNAGE0FLAG_MAX (20)
 

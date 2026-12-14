@@ -34,6 +34,7 @@
 #include <esp_mac.h>
 #include "flight_control.hpp"
 #include "mission.hpp"
+#include "blackbox.hpp"
 
 #define RL_SERVICE_UUID "6e0f0000-7a1c-4b2e-9c3d-52a1f0e4b7d1"
 #define RL_INFO_UUID    "6e0f0001-7a1c-4b2e-9c3d-52a1f0e4b7d1"
@@ -44,9 +45,15 @@
 #define LINK_TIMEOUT_MS 500  // no heartbeat for this long = link lost = auto land
 
 // Manual sticks "s:x,y,z", each -1..1 (x right, y forward, z up).
-// The flight code tilts 36 deg at Stick = 1, so 0.14 caps the tilt at about 5 deg (gentle, for first flights).
-#define STICK_TILT_SCALE 0.14f
-#define STICK_CLIMB_SCALE 0.35f  // auto altitude: target moves 0.14 m/s at full stick (stock dead band is 0.2)
+// The flight code commands 0.4 rad (23 deg) of tilt at Stick = 1. With 0.26 a full stick tilts 6 deg.
+// Expo: half the curve is cubic, so small inputs stay fine (half stick = 1.9 deg) and full stick has
+// authority to stop a drift. Was linear 0.14 (3.2 deg at full): too slow to react, so you pushed harder
+// and then overshot.
+#define STICK_TILT_SCALE 0.26f
+#define STICK_EXPO       0.5f
+// Auto altitude: the target moves 0.4 m/s * Stick, so 0.625 = 0.25 m/s on the up/down buttons
+// (keep it above the stock 0.2 dead band). How far the target may run ahead: ALT_REF_LEAD.
+#define STICK_CLIMB_SCALE 0.625f
 // STICK_ROLL_SIGN / STICK_PITCH_SIGN live in rc.hpp
 #define LOG_LINE_LEN    120
 #define LOG_QUEUE_LEN   24
@@ -56,6 +63,7 @@ volatile uint16_t Connect_flag = 0;
 volatile uint8_t MyMacAddr[6];
 volatile uint8_t Rc_err_flag = 0;
 volatile float Stick[16];
+volatile float Stick_input[3];
 volatile uint8_t Recv_MAC[3];
 
 static volatile uint32_t Last_heartbeat_ms = 0;
@@ -67,7 +75,7 @@ static QueueHandle_t Log_queue             = nullptr;
 // Manifest: keep it under 512 bytes, the BLE limit for one attribute value (NimBLE silently
 // refuses longer values and the app then reads an empty manifest).
 static const char *MANIFEST =
-    "{\"v\":1,\"type\":\"stampfly\",\"name\":\"StampFly\",\"fw\":\"0.2.0\","
+    "{\"v\":1,\"type\":\"stampfly\",\"name\":\"StampFly\",\"fw\":\"" FW_VERSION "\","
     "\"heartbeat_ms\":50,\"failsafe_ms\":500,\"sticks\":true,"
     "\"controls\":["
     "{\"id\":\"takeoff\",\"label\":\"Hop\",\"kind\":\"tap\"},"
@@ -83,6 +91,7 @@ void link_log(char level, const char *fmt, ...) {
     vsnprintf(line + 2, sizeof(line) - 2, fmt, args);
     va_end(args);
     USBSerial.printf("%s\r\n", line);
+    blackbox_event(line);
     if (Log_queue) xQueueSend(Log_queue, line, 0);  // never block the flight loop
 }
 
@@ -96,8 +105,11 @@ static void handle_command(const std::string &cmd) {
         y = constrain(y, -1.0f, 1.0f);
         z = constrain(z, -1.0f, 1.0f);
         if (Mode != FLIGHT_MODE) x = y = z = 0;  // sticks only act while flying
-        Stick[AILERON]  = STICK_ROLL_SIGN * STICK_TILT_SCALE * x;
-        Stick[ELEVATOR] = STICK_PITCH_SIGN * STICK_TILT_SCALE * y;
+        Stick_input[0] = x;
+        Stick_input[1] = y;
+        Stick_input[2] = z;
+        Stick[AILERON]  = STICK_ROLL_SIGN * STICK_TILT_SCALE * ((1 - STICK_EXPO) * x + STICK_EXPO * x * x * x);
+        Stick[ELEVATOR] = STICK_PITCH_SIGN * STICK_TILT_SCALE * ((1 - STICK_EXPO) * y + STICK_EXPO * y * y * y);
         Stick[THROTTLE] = STICK_CLIMB_SCALE * z;
         if (x != 0 || y != 0 || z != 0) mission_manual_input();
         return;

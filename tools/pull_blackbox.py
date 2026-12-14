@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Pull StampFly black box flights over WiFi into logs/blackbox/ and decode them to CSV.
+
+The drone must be on, parked, and on the same WiFi as the Mac (src/secrets.h). It keeps the last
+~10 flights in flash, so this works any time later, e.g. after flying outdoors without WiFi.
+Flights already pulled are skipped. Standard library only.
+
+    python3 tools/pull_blackbox.py                 # from stampfly.local
+    python3 tools/pull_blackbox.py --host 192.168.1.42
+    python3 tools/pull_blackbox.py --decode FILE   # re-decode a saved .bin
+
+Per flight: flight-NNNN.bin (raw), flight-NNNN.csv (50 Hz samples), flight-NNNN-events.txt (log lines).
+Format: experiments/2026-12-stampfly/src/blackbox.cpp.
+"""
+import argparse
+import csv
+import json
+import pathlib
+import struct
+import sys
+import urllib.request
+
+OUT_DIR = pathlib.Path(__file__).resolve().parent.parent / "logs" / "blackbox"
+HEADER = struct.Struct("<IHHHHIIII16s20s")
+SAMPLE = struct.Struct("<IBBhhhhhhhhHBBBBbbbB")
+MAGIC = 0x42424653
+MODES = {0: "INIT", 1: "CAL", 2: "FLY", 3: "PARK", 4: "LOG", 5: "LAND", 6: "FLIP"}
+COLUMNS = ["t", "mode", "link", "undervolt", "roll", "pitch", "yaw", "p", "q", "r", "alt", "alt_ref", "vbat",
+           "m_fr", "m_fl", "m_rr", "m_rl", "stick_x", "stick_y", "stick_z", "front_cm"]
+
+
+def decode(raw: bytes, stem: pathlib.Path) -> str:
+    magic, version, sample_size, rate, flags, seq, n, ev_len, t0, fw, _ = HEADER.unpack_from(raw)
+    if magic != MAGIC or sample_size != SAMPLE.size:
+        raise ValueError(f"{stem}: not a black box record (version {version})")
+    with stem.with_suffix(".csv").open("w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(COLUMNS)
+        for i in range(n):
+            (t, mode, fl, roll, pitch, yaw, p, q, r, alt, ref, mv, fr, fl_, rr, rl, sx, sy, sz,
+             front) = SAMPLE.unpack_from(raw, HEADER.size + i * SAMPLE.size)
+            w.writerow([f"{(t - t0) / 1000:.2f}", MODES.get(mode, mode), fl & 1, (fl >> 1) & 1,
+                        roll / 100, pitch / 100, yaw / 100, p / 10, q / 10, r / 10, alt / 1000, ref / 1000,
+                        mv / 1000, fr, fl_, rr, rl, sx / 100, sy / 100, sz / 100, front])
+    events = raw[HEADER.size + n * SAMPLE.size:][:ev_len].decode("utf-8", "replace")
+    # Event lines carry the drone's millis(); make them relative to the first sample like the CSV
+    lines = []
+    for line in events.splitlines():
+        ms, _, text = line.partition(" ")
+        lines.append(f"{(int(ms) - t0) / 1000:8.2f}  {text}" if ms.isdigit() else line)
+    stem.with_name(stem.name + "-events.txt").write_text("\n".join(lines) + "\n")
+    cut = " (start cut: longer than the RAM ring)" if flags & 1 else ""
+    return f"flight {seq}: {n / rate:.0f} s at {rate} Hz, fw {fw.rstrip(b'\0').decode()}{cut}"
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--host", default="stampfly.local")
+    parser.add_argument("--decode", type=pathlib.Path, help="decode a saved .bin instead of downloading")
+    args = parser.parse_args()
+
+    if args.decode:
+        print(decode(args.decode.read_bytes(), args.decode.with_suffix("")))
+        return
+
+    base = f"http://{args.host}"
+    try:
+        with urllib.request.urlopen(base + "/", timeout=10) as r:
+            index = json.load(r)
+    except Exception as e:  # noqa: BLE001 - one message for every way the drone can be unreachable
+        sys.exit(f"cannot reach the drone at {base}: {e}\n(on, parked, same WiFi? 503 means it is flying or busy)")
+
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    flights = index.get("flights", [])
+    print(f"drone fw {index.get('fw')}, {len(flights)} flights stored")
+    for fl in sorted(flights, key=lambda f: f["seq"]):
+        stem = OUT_DIR / f"flight-{fl['seq']:04d}"
+        if stem.with_suffix(".bin").exists():
+            continue
+        with urllib.request.urlopen(f"{base}/flight?seq={fl['seq']}", timeout=60) as r:
+            raw = r.read()
+        if len(raw) != fl["bytes"]:
+            print(f"flight {fl['seq']}: short download ({len(raw)} of {fl['bytes']} bytes), skipped")
+            continue
+        stem.with_suffix(".bin").write_bytes(raw)
+        print(decode(raw, stem), "->", stem.with_suffix(".csv").relative_to(OUT_DIR.parent.parent))
+
+
+if __name__ == "__main__":
+    main()
