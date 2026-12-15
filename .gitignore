@@ -19,3 +19,4 @@ firmware-backups/
 
 # Neural network outputs (plots from private logs, trained models)
 nn/out/
+pre-rewrite-history.bundle
