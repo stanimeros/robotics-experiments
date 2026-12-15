@@ -75,10 +75,10 @@ volatile float Clearance       = 0.0f;  // real distance to whatever is below (m
 // height stays continuous (height above the takeoff floor). Clearance stays the raw ToF.
 #define BARO_M_PER_PA    0.085f  // 1 Pa = 8.5 cm near sea level
 #define CHECK_WINDOW     15      // ToF samples, ~0.5 s at 30 Hz
-#define CHECK_MIN_MM     350     // ToF must move at least this much in the window
-#define CHECK_UNCONF_MM  300     // and the barometer must disagree by this much
-                                // (350/300: replaying v3 flights 1-3 caught the 3 bed crossings and nothing else;
-                                // 200/150 fired 21 times on real moves, the barometer lags short ones)
+#define CHECK_MIN_MM     250     // ToF must move at least this much in the window
+#define CHECK_UNCONF_MM  200     // and the barometer must disagree by this much
+                                // Replaying v3 flights 1-3 (3 bed crossings): 350/300 caught 3, no false;
+                                // 250/200 caught 3, 3 false (fast overshoots the barometer lags); 200/150: 13 false
 #define CHECK_SETTLE     105     // samples (~3.5 s) after the motors start: takeoff prop wash settled
 #define CHECK_MIN_RANGE  150     // below this: ground effect, landing, touchdown
 static int16_t Surface_offset_mm = 0;
