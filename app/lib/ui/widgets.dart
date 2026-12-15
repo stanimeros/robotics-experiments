@@ -5,98 +5,37 @@ import 'package:material_ui/material_ui.dart';
 
 import 'theme.dart';
 
-/// Dark background with a faint perspective grid and a glow at the top.
+/// Plain background.
 class HudBackground extends StatelessWidget {
   const HudBackground({super.key, required this.child});
   final Widget child;
 
   @override
-  Widget build(BuildContext context) => CustomPaint(painter: _GridPainter(), child: child);
+  Widget build(BuildContext context) => ColoredBox(color: Hud.bg, child: child);
 }
 
-class _GridPainter extends CustomPainter {
-  @override
-  void paint(Canvas canvas, Size size) {
-    final rect = Offset.zero & size;
-    canvas.drawRect(rect, Paint()..color = Hud.bg);
-    canvas.drawRect(
-      rect,
-      Paint()
-        ..shader = RadialGradient(
-          center: const Alignment(0, -1.1),
-          radius: 1.2,
-          colors: [Hud.violet.withValues(alpha: 0.22), Hud.cyan.withValues(alpha: 0.05), Colors.transparent],
-          stops: const [0, 0.45, 1],
-        ).createShader(rect),
-    );
-    final grid = Paint()
-      ..color = Hud.cyan.withValues(alpha: 0.05)
-      ..strokeWidth = 1;
-    const step = 28.0;
-    for (var x = 0.0; x < size.width; x += step) {
-      canvas.drawLine(Offset(x, 0), Offset(x, size.height), grid);
-    }
-    for (var y = 0.0; y < size.height; y += step) {
-      canvas.drawLine(Offset(0, y), Offset(size.width, y), grid);
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
-}
-
-/// Glass panel with corner brackets.
+/// Flat rounded card.
 class HudPanel extends StatelessWidget {
   const HudPanel({super.key, required this.child, this.padding = const EdgeInsets.all(14), this.accent = Hud.cyan});
   final Widget child;
   final EdgeInsets padding;
-  final Color accent;
+  final Color accent; // kept for callers; the card itself stays neutral
 
   @override
   Widget build(BuildContext context) {
-    return CustomPaint(
-      foregroundPainter: _BracketPainter(accent),
-      child: Container(
-        padding: padding,
-        decoration: BoxDecoration(
-          color: Hud.bgRaised.withValues(alpha: 0.72),
-          border: Border.all(color: accent.withValues(alpha: 0.18)),
-          borderRadius: BorderRadius.circular(6),
-        ),
-        child: child,
+    return Container(
+      padding: padding,
+      decoration: BoxDecoration(
+        color: Hud.bgRaised,
+        border: Border.all(color: Hud.line),
+        borderRadius: BorderRadius.circular(16),
       ),
+      child: child,
     );
   }
 }
 
-class _BracketPainter extends CustomPainter {
-  _BracketPainter(this.color);
-  final Color color;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final p = Paint()
-      ..color = color.withValues(alpha: 0.8)
-      ..strokeWidth = 1.6
-      ..style = PaintingStyle.stroke;
-    const l = 10.0;
-    final w = size.width, h = size.height;
-    for (final (o, dx, dy) in [
-      (Offset.zero, 1.0, 1.0),
-      (Offset(w, 0), -1.0, 1.0),
-      (Offset(0, h), 1.0, -1.0),
-      (Offset(w, h), -1.0, -1.0),
-    ]) {
-      canvas.drawLine(o, o + Offset(l * dx, 0), p);
-      canvas.drawLine(o, o + Offset(0, l * dy), p);
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant _BracketPainter old) => old.color != color;
-}
-
-/// Label over a big monospaced value.
+/// Small label over a big value.
 class Readout extends StatelessWidget {
   const Readout({super.key, required this.label, required this.value, this.unit, this.color = Hud.text});
   final String label;
@@ -110,8 +49,8 @@ class Readout extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
-        Text(label.toUpperCase(), style: Hud.label()),
-        const SizedBox(height: 4),
+        Text(label, style: Hud.label()),
+        const SizedBox(height: 2),
         Row(
           crossAxisAlignment: CrossAxisAlignment.baseline,
           textBaseline: TextBaseline.alphabetic,
@@ -119,7 +58,7 @@ class Readout extends StatelessWidget {
             Text(value, style: Hud.value(color: color)),
             if (unit != null) ...[
               const SizedBox(width: 3),
-              Text(unit!, style: Hud.value(size: 12, color: Hud.dim)),
+              Text(unit!, style: Hud.label()),
             ],
           ],
         ),
@@ -128,7 +67,7 @@ class Readout extends StatelessWidget {
   }
 }
 
-/// Glowing outlined button.
+/// Flat tonal button.
 class GlowButton extends StatefulWidget {
   const GlowButton({
     super.key,
@@ -169,16 +108,14 @@ class _GlowButtonState extends State<GlowButton> {
         duration: const Duration(milliseconds: 120),
         height: widget.height,
         decoration: BoxDecoration(
-          color: c.withValues(alpha: _down ? 0.28 : 0.1),
-          borderRadius: BorderRadius.circular(10),
-          border: Border.all(color: c.withValues(alpha: enabled ? 0.9 : 0.3), width: 1.4),
-          boxShadow: enabled ? [BoxShadow(color: c.withValues(alpha: _down ? 0.55 : 0.25), blurRadius: 18)] : null,
+          color: c.withValues(alpha: !enabled ? 0.06 : (_down ? 0.3 : 0.16)),
+          borderRadius: BorderRadius.circular(14),
         ),
         child: Row(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
             if (widget.icon != null) ...[Icon(widget.icon, color: c, size: 20), const SizedBox(width: 8)],
-            Text(widget.label.toUpperCase(), style: Hud.label(c).copyWith(fontSize: 15, letterSpacing: 3)),
+            Text(widget.label, style: TextStyle(color: c, fontSize: 16, fontWeight: FontWeight.w600)),
           ],
         ),
       ),
@@ -243,17 +180,15 @@ class _HoldButtonState extends State<HoldButton> with SingleTickerProviderStateM
             height: widget.height,
             clipBehavior: Clip.antiAlias,
             decoration: BoxDecoration(
-              color: c.withValues(alpha: 0.1),
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: c.withValues(alpha: enabled ? 0.9 : 0.3), width: 1.4),
-              boxShadow: enabled ? [BoxShadow(color: c.withValues(alpha: 0.25 + 0.4 * p), blurRadius: 18 + 12 * p)] : null,
+              color: c.withValues(alpha: enabled ? 0.16 : 0.06),
+              borderRadius: BorderRadius.circular(14),
             ),
             child: Stack(
               children: [
                 FractionallySizedBox(
                   widthFactor: p,
                   heightFactor: 1,
-                  child: ColoredBox(color: c.withValues(alpha: 0.35)),
+                  child: ColoredBox(color: c.withValues(alpha: 0.4)),
                 ),
                 Center(
                   child: Row(
@@ -261,9 +196,9 @@ class _HoldButtonState extends State<HoldButton> with SingleTickerProviderStateM
                     children: [
                       Icon(Icons.power_settings_new, color: c, size: 20),
                       const SizedBox(width: 8),
-                      Text(widget.label.toUpperCase(), style: Hud.label(c).copyWith(fontSize: 15, letterSpacing: 3)),
-                      const SizedBox(width: 10),
-                      Text('HOLD', style: Hud.label(c.withValues(alpha: 0.6)).copyWith(fontSize: 10)),
+                      Text(widget.label, style: TextStyle(color: c, fontSize: 16, fontWeight: FontWeight.w600)),
+                      const SizedBox(width: 8),
+                      Text('hold', style: Hud.label(c.withValues(alpha: 0.7))),
                     ],
                   ),
                 ),
@@ -343,32 +278,16 @@ class _PadPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final c = size.center(Offset.zero);
     final r = size.shortestSide / 2;
-    canvas.drawCircle(c, r - 2, Paint()..color = color.withValues(alpha: 0.06));
-    final ring = Paint()
-      ..color = color.withValues(alpha: 0.35)
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.4;
-    canvas.drawCircle(c, r - 2, ring);
-    canvas.drawCircle(c, r * 0.5, ring..color = color.withValues(alpha: 0.15));
-    canvas.drawLine(c - Offset(r - 10, 0), c + Offset(r - 10, 0), ring);
-    canvas.drawLine(c - Offset(0, r - 10), c + Offset(0, r - 10), ring);
-    final k = c + knob * (r - 30);
+    canvas.drawCircle(c, r, Paint()..color = Hud.bgRaised);
     canvas.drawCircle(
-      k,
-      28,
+      c,
+      r - 0.5,
       Paint()
-        ..color = color.withValues(alpha: 0.35)
-        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 12),
+        ..color = Hud.line
+        ..style = PaintingStyle.stroke,
     );
-    canvas.drawCircle(k, 26, Paint()..color = Hud.bgRaised);
-    canvas.drawCircle(
-      k,
-      26,
-      Paint()
-        ..color = color
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 2,
-    );
+    canvas.drawCircle(c, 4, Paint()..color = color.withValues(alpha: 0.3));
+    canvas.drawCircle(c + knob * (r - 30), 26, Paint()..color = color.withValues(alpha: 0.85));
   }
 
   @override
@@ -417,113 +336,37 @@ class _PressButtonState extends State<PressButton> {
         width: 72,
         height: 84,
         decoration: BoxDecoration(
-          color: c.withValues(alpha: _down ? 0.3 : 0.08),
-          borderRadius: BorderRadius.circular(10),
-          border: Border.all(color: c.withValues(alpha: 0.7), width: 1.4),
-          boxShadow: _down ? [BoxShadow(color: c.withValues(alpha: 0.5), blurRadius: 16)] : null,
+          color: _down ? c.withValues(alpha: 0.3) : Hud.bgRaised,
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: Hud.line),
         ),
-        child: Icon(widget.icon, color: c, size: 34),
+        child: Icon(widget.icon, color: c, size: 32),
       ),
     );
   }
 }
 
-/// Radar sweep with a caption. Used while scanning and while connecting.
-class RadarLoader extends StatefulWidget {
+/// Spinner with a caption. Used while scanning and while connecting.
+class RadarLoader extends StatelessWidget {
   const RadarLoader({super.key, required this.label, this.color = Hud.cyan, this.size = 140});
   final String label;
   final Color color;
-  final double size;
-
-  @override
-  State<RadarLoader> createState() => _RadarLoaderState();
-}
-
-class _RadarLoaderState extends State<RadarLoader> with SingleTickerProviderStateMixin {
-  late final AnimationController _c = AnimationController(vsync: this, duration: const Duration(milliseconds: 1800))
-    ..repeat();
-
-  @override
-  void dispose() {
-    _c.dispose();
-    super.dispose();
-  }
+  final double size; // kept for callers
 
   @override
   Widget build(BuildContext context) {
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        RepaintBoundary(
-          child: CustomPaint(
-            size: Size.square(widget.size),
-            painter: _RadarPainter(_c, widget.color),
-          ),
-        ),
-        const SizedBox(height: 20),
-        FadeTransition(
-          opacity: Tween(begin: 0.4, end: 1.0).animate(CurvedAnimation(parent: _c, curve: const _Pulse())),
-          child: Text(widget.label, style: Hud.label(widget.color).copyWith(letterSpacing: 3)),
-        ),
+        SizedBox.square(dimension: 32, child: CircularProgressIndicator(strokeWidth: 2.5, color: color)),
+        const SizedBox(height: 16),
+        Text(label, style: Hud.label(Hud.dim).copyWith(fontSize: 14)),
       ],
     );
   }
 }
 
-/// 0 → 1 → 0 over one cycle.
-class _Pulse extends Curve {
-  const _Pulse();
-  @override
-  double transformInternal(double t) => 1 - (2 * t - 1).abs();
-}
-
-class _RadarPainter extends CustomPainter {
-  _RadarPainter(this.anim, this.color) : super(repaint: anim);
-  final Animation<double> anim;
-  final Color color;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final c = size.center(Offset.zero);
-    final r = size.shortestSide / 2;
-    final t = anim.value;
-    final stroke = Paint()
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1;
-
-    // Static rings and crosshair
-    for (final f in [1.0, 0.66, 0.33]) {
-      canvas.drawCircle(c, r * f, stroke..color = color.withValues(alpha: 0.18));
-    }
-    canvas.drawLine(c.translate(-r, 0), c.translate(r, 0), stroke..color = color.withValues(alpha: 0.12));
-    canvas.drawLine(c.translate(0, -r), c.translate(0, r), stroke);
-
-    // Expanding ping
-    canvas.drawCircle(c, r * t, stroke..color = color.withValues(alpha: 0.5 * (1 - t))..strokeWidth = 2);
-
-    // Rotating sweep with a fading tail
-    final angle = 2 * 3.141592653589793 * t;
-    final rect = Rect.fromCircle(center: c, radius: r);
-    canvas.drawCircle(
-      c,
-      r,
-      Paint()
-        ..shader = SweepGradient(
-          colors: [color.withValues(alpha: 0), color.withValues(alpha: 0.35)],
-          stops: const [0.75, 1.0],
-          transform: GradientRotation(angle - 3.141592653589793 / 2),
-        ).createShader(rect),
-    );
-    final tip = c + Offset.fromDirection(angle - 3.141592653589793 / 2, r);
-    canvas.drawLine(c, tip, Paint()..color = color..strokeWidth = 2..strokeCap = StrokeCap.round);
-    canvas.drawCircle(c, 3, Paint()..color = color);
-  }
-
-  @override
-  bool shouldRepaint(covariant _RadarPainter old) => old.color != color;
-}
-
-/// Page route that fades in with a slight zoom, in keeping with the HUD look.
+/// Page route that fades in with a slight zoom.
 class HudRoute<T> extends PageRouteBuilder<T> {
   HudRoute({required WidgetBuilder builder})
       : super(

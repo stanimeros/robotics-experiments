@@ -40,44 +40,35 @@ class _DroneViewState extends State<DroneView> {
         DateTime.now().difference(d.events.first.time) < const Duration(seconds: 3);
     // Hop spins up for about 2.5 s before it leaves the ground
     final takingOff = mode == 'FLY' && (d.num('alt') ?? 0) < 0.1 && (d.num('ft') ?? 0) < 4;
-    final (status, color) = takingOff ? ('TAKING OFF', Hud.cyan) : _status(mode, killed, connected);
+    final (status, color) = takingOff ? ('Taking off', Hud.cyan) : _status(mode, killed, connected);
     final flying = connected && mode == 'FLY';
 
     // Top bar, full width: back to the device list, status, then the numbers
     final topBar = HudPanel(
       accent: color,
-      padding: const EdgeInsets.fromLTRB(4, 6, 18, 6),
+      padding: const EdgeInsets.fromLTRB(4, 8, 18, 8),
       child: Row(
         children: [
-          // Back to the device list: a framed HUD button like the others, so it reads as a button
-          Padding(
-            padding: const EdgeInsets.only(left: 8, right: 12),
-            child: Material(
-              color: Colors.transparent,
-              child: InkWell(
-                onTap: () => Navigator.of(context).pop(),
-                borderRadius: BorderRadius.circular(10),
-                child: Container(
-                  width: 44,
-                  height: 44,
-                  decoration: BoxDecoration(
-                    color: Hud.cyan.withValues(alpha: 0.08),
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(color: Hud.cyan.withValues(alpha: 0.7), width: 1.4),
-                  ),
-                  child: const Icon(Icons.arrow_back, color: Hud.cyan, size: 22),
-                ),
-              ),
-            ),
-          ),
+          // Back to the device list
+          IconButton(onPressed: () => Navigator.of(context).pop(), icon: const Icon(Icons.arrow_back, color: Hud.text)),
+          const SizedBox(width: 8),
           SizedBox(
             width: 170,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(status, style: Hud.value(size: 20, color: color).copyWith(letterSpacing: 4)),
+                Row(
+                  children: [
+                    Container(width: 8, height: 8, decoration: BoxDecoration(color: color, shape: BoxShape.circle)),
+                    const SizedBox(width: 8),
+                    Text(status, style: Hud.value(size: 18, color: color)),
+                  ],
+                ),
                 if (mode == 'FLY' || mode == 'LAND')
-                  Text('${d.num('ft')?.toStringAsFixed(1) ?? '0.0'} s', style: Hud.value(size: 12, color: Hud.dim)),
+                  Padding(
+                    padding: const EdgeInsets.only(left: 16),
+                    child: Text('${d.num('ft')?.toStringAsFixed(1) ?? '0.0'} s', style: Hud.label()),
+                  ),
               ],
             ),
           ),
@@ -184,20 +175,20 @@ class _DroneViewState extends State<DroneView> {
 
   /// Front distance; 9999 or anything past 2 m means nothing in range.
   Widget _front(double? mm) {
-    if (mm == null || mm <= 0 || mm >= 2000) return const Readout(label: 'Front', value: 'clear');
+    if (mm == null || mm <= 0 || mm >= 2000) return const Readout(label: 'Front', value: 'Clear');
     final color = mm < 400 ? Hud.red : (mm < 800 ? Hud.amber : Hud.text);
     return Readout(label: 'Front', value: (mm / 1000).toStringAsFixed(2), unit: 'm', color: color);
   }
 
   (String, Color) _status(String mode, bool killed, bool connected) {
-    if (!connected) return ('NO LINK', Hud.dim);
-    if (killed) return ('KILLED', Hud.red);
+    if (!connected) return ('No link', Hud.dim);
+    if (killed) return ('Killed', Hud.red);
     return switch (mode) {
-      'PARK' => ('READY', Hud.green),
-      'FLY' => ('FLYING', Hud.cyan),
-      'LAND' => ('LANDING', Hud.amber),
-      'CAL' || 'INIT' => ('CALIBRATING', Hud.violet),
-      'PREP' => ('PREPARING', Hud.violet), // calibrating on the ground before a hop
+      'PARK' => ('Ready', Hud.green),
+      'FLY' => ('Flying', Hud.cyan),
+      'LAND' => ('Landing', Hud.amber),
+      'CAL' || 'INIT' => ('Calibrating', Hud.violet),
+      'PREP' => ('Preparing', Hud.violet), // calibrating on the ground before a hop
       _ => (mode, Hud.text),
     };
   }

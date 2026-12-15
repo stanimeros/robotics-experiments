@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:universal_ble/universal_ble.dart';
@@ -40,8 +41,8 @@ class _TopBar extends StatelessWidget {
     return Row(
       children: [
         if (onBack != null)
-          IconButton(onPressed: onBack, icon: const Icon(Icons.chevron_left, color: Hud.cyan, size: 28)),
-        Expanded(child: Text(title, style: Hud.label(Hud.text).copyWith(fontSize: 14, letterSpacing: 3))),
+          IconButton(onPressed: onBack, icon: const Icon(Icons.arrow_back, color: Hud.text)),
+        Expanded(child: Text(title, style: Hud.value(size: 22))),
       ],
     );
   }
@@ -120,20 +121,13 @@ class _ScanScreenState extends State<ScanScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                const _TopBar(title: 'MISSION CONTROL'),
-                const SizedBox(height: 28),
-                Text(
-                  _ble == AvailabilityState.poweredOn ? 'SCANNING FOR DEVICES' : 'BLUETOOTH ${_ble.name.toUpperCase()}',
-                  style: Hud.label(_ble == AvailabilityState.poweredOn ? Hud.cyan : Hud.amber),
-                ),
+                const _TopBar(title: 'Mission Control'),
+                const SizedBox(height: 20),
+                Text('Nearby devices', style: Hud.label()),
                 const SizedBox(height: 12),
                 Expanded(
                   child: devices.isEmpty
-                      ? Center(
-                          child: _ble == AvailabilityState.poweredOn
-                              ? const RadarLoader(label: 'NOTHING IN RANGE YET')
-                              : const RadarLoader(label: 'WAITING FOR BLUETOOTH', color: Hud.amber),
-                        )
+                      ? Center(child: _emptyState())
                       : ListView.separated(
                           itemCount: devices.length,
                           separatorBuilder: (_, _) => const SizedBox(height: 10),
@@ -147,12 +141,71 @@ class _ScanScreenState extends State<ScanScreen> {
                           },
                         ),
                 ),
-                _DeviceCard(name: 'Simulated Drone', detail: 'SIM', color: Hud.violet, onTap: () => _open(SimulatedDrone.new)),
+                _DeviceCard(name: 'Simulated Drone', detail: 'Sim', color: Hud.violet, onTap: () => _open(SimulatedDrone.new)),
               ],
             ),
           ),
         ),
       ),
+    );
+  }
+}
+
+/// Shown when the list is empty: a spinner only while there is really something to wait for,
+/// otherwise say what is wrong and offer the fix.
+extension on _ScanScreenState {
+  Widget _emptyState() {
+    final android = defaultTargetPlatform == TargetPlatform.android;
+    return switch (_ble) {
+      AvailabilityState.poweredOn => const RadarLoader(label: 'Looking for devices…'),
+      AvailabilityState.unknown || AvailabilityState.resetting => const RadarLoader(label: 'Checking Bluetooth…'),
+      AvailabilityState.poweredOff => _BluetoothNotice(
+          icon: Icons.bluetooth_disabled,
+          title: 'Bluetooth is off',
+          // iOS does not let apps switch Bluetooth on
+          detail: android ? 'Turn it on to find your devices.' : 'Turn it on in Control Center or Settings.',
+          action: android ? 'Turn on' : null,
+          onAction: () => UniversalBle.enableBluetooth().catchError((_) => false),
+        ),
+      AvailabilityState.unauthorized => _BluetoothNotice(
+          icon: Icons.bluetooth_disabled,
+          title: 'Bluetooth permission needed',
+          detail: android ? 'Allow it to find your devices.' : 'Allow it in Settings > Mission Control.',
+          action: android ? 'Allow' : null,
+          onAction: () => _startScan(),
+        ),
+      AvailabilityState.unsupported => const _BluetoothNotice(
+          icon: Icons.bluetooth_disabled,
+          title: 'No Bluetooth on this device',
+          detail: 'You can still try the simulated drone below.',
+        ),
+    };
+  }
+}
+
+class _BluetoothNotice extends StatelessWidget {
+  const _BluetoothNotice({required this.icon, required this.title, required this.detail, this.action, this.onAction});
+  final IconData icon;
+  final String title;
+  final String detail;
+  final String? action;
+  final VoidCallback? onAction;
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Icon(icon, color: Hud.amber, size: 40),
+        const SizedBox(height: 16),
+        Text(title, style: Hud.value(size: 18)),
+        const SizedBox(height: 6),
+        Text(detail, textAlign: TextAlign.center, style: Hud.label().copyWith(fontSize: 14)),
+        if (action != null) ...[
+          const SizedBox(height: 20),
+          SizedBox(width: 180, child: GlowButton(label: action!, color: Hud.cyan, height: 48, onPressed: onAction)),
+        ],
+      ],
     );
   }
 }
@@ -172,10 +225,10 @@ class _DeviceCard extends StatelessWidget {
         accent: color,
         child: Row(
           children: [
-            Expanded(child: Text(name.toUpperCase(), style: Hud.value(size: 17))),
-            Text(detail, style: Hud.value(size: 13, color: Hud.dim)),
+            Expanded(child: Text(name, style: Hud.value(size: 17))),
+            Text(detail, style: Hud.label()),
             const SizedBox(width: 8),
-            Icon(Icons.chevron_right, color: color),
+            Icon(Icons.chevron_right, color: Hud.dim),
           ],
         ),
       ),
@@ -227,7 +280,7 @@ class _DeviceScreenState extends State<DeviceScreen> {
                 children: [
                   // Landscape (the drone screen) has its own back button in its status bar: no room for this one
                   if (MediaQuery.sizeOf(context).width < MediaQuery.sizeOf(context).height) ...[
-                    _TopBar(title: _device.name.toUpperCase(), onBack: () => Navigator.of(context).pop()),
+                    _TopBar(title: _device.name, onBack: () => Navigator.of(context).pop()),
                     const SizedBox(height: 16),
                   ],
                   Expanded(
@@ -246,7 +299,7 @@ class _DeviceScreenState extends State<DeviceScreen> {
                           ? Center(
                               key: const ValueKey('loading'),
                               child: RadarLoader(
-                                label: _device.state == LinkState.reconnecting ? 'RETRYING…' : 'CONNECTING…',
+                                label: _device.state == LinkState.reconnecting ? 'Retrying…' : 'Connecting…',
                                 color: _device.state == LinkState.reconnecting ? Hud.amber : Hud.cyan,
                               ),
                             )
