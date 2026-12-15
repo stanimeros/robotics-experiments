@@ -17,9 +17,9 @@
 #define LIMIT_SINK  0.15f   // the floor rule's climb speed (LIMIT_SINK_MPS)
 #define BRAKE_LOOPS 400     // the PID's braking window after an up/down release, in loops
 
-// Real control (fw 0.7.0): once per flight, after a steady hover, the network takes over and flies the app's
+// Real control (fw 0.7.1): once per flight, right after the PID's climb, the network takes over and flies the app's
 // sticks until landing; the PID chain keeps running underneath and takes back over on any check in supervise().
-#define NN_STEADY_MS   3000   // steady hover this long before it takes over
+#define NN_TAKEOVER_ALT_ERR 0.10f  // m: the climb is done once this close to the height target (and >= 0.3 m up)
 #define NN_TILT_MAX    25.0f  // deg: more -> PID
 #define NN_ALT_ERR_MAX 0.30f  // m from the height target -> PID
 #define NN_SAT_MS      500    // an output pinned at its limit this long -> PID
@@ -32,7 +32,7 @@ volatile uint16_t Nn_us  = 0;
 volatile uint8_t Nn_ok   = 0;
 volatile uint8_t Nn_active = 0;
 static bool Nn_used = false;  // it gets one window per flight
-static uint32_t Steady_since = 0, Active_since = 0, Sat_since = 0;
+static uint32_t Active_since = 0, Sat_since = 0;
 
 #define HIST (NN_P_IN - 18) / 4  // past outputs the network sees (rl_pilot.HIST); [0] = the last one
 static float A_hist[4][4] = {};
@@ -72,17 +72,13 @@ void nn_pilot_init(void) {
 }
 
 static float tilt_now_deg(void) { return fmaxf(fabsf(Roll_angle), fabsf(Pitch_angle)) * (float)RAD_TO_DEG; }
-static bool sticks_moved(void) {
-    return fabsf(Stick_input[0]) > 0.05f || fabsf(Stick_input[1]) > 0.05f || fabsf(Stick_input[2]) > 0.05f ||
-           Stick[RUDDER] != 0.0f;
-}
 
 static void hand_back(char level, const char *why) {
     Nn_active = 0;
     link_log(level, "NN pilot -> PID: %s (after %.1f s)", why, (millis() - Active_since) / 1000.0f);
 }
 
-// Every loop: take over after a steady hover, give back on the first sign of trouble
+// Every loop: take over when the climb is done, give back on the first sign of trouble
 static void supervise(void) {
     const uint32_t now = millis();
     const float tilt   = tilt_now_deg();
@@ -103,10 +99,10 @@ static void supervise(void) {
             hand_back('W', "an output pinned at its limit");
         return;
     }
-    const bool steady = Nn_ok && !Nn_used && Mode == FLIGHT_MODE && !sticks_moved() && tilt < 10.0f && aerr < 0.10f &&
-                        fabsf(Alt_velocity) < 0.2f && Clearance >= 0.3f && tof_fresh(300);
-    Steady_since = steady ? (Steady_since ? Steady_since : now) : 0;
-    if (Steady_since && now - Steady_since > NN_STEADY_MS) {
+    // Right after the PID's climb, whatever the sticks do (the pilot keeps flying from the app)
+    const bool climbed = Nn_ok && !Nn_used && Mode == FLIGHT_MODE && Clearance >= 0.3f && aerr < NN_TAKEOVER_ALT_ERR &&
+                         tilt < 10.0f && tof_fresh(300);
+    if (climbed) {
         Nn_active = 1;
         Nn_used   = true;
         Active_since = now;
@@ -138,7 +134,6 @@ void nn_pilot_update(void) {
         last_us   = 0;
         Nn_active = 0;
         Nn_used   = false;
-        Steady_since = 0;
         return;
     }
     supervise();

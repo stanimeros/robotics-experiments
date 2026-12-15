@@ -1,5 +1,6 @@
 // The pilot network. It runs next to the PID chain every 2nd loop while flying or landing (shadow), and once per
-// flight it flies for real: after a 3 s steady hover (sticks centred) it drives the motors, following the app's
+// flight it flies for real: right after the PID's climb (>= 0.3 m, within 0.1 m of the
+// height target) it drives the motors, following the app's
 // sticks, until landing. The PID takes back over on tilt > 25 deg, height 0.3 m off, a stale height sensor, an
 // output pinned at its limit, or landing (nn_pilot.cpp, supervise()). The PID always lands. Outputs: thrust, roll, pitch, yaw push, each -1..1.
 // Inputs are built exactly like Pilot.obs() in nn/rl_pilot.py; weights in nn_pilot_weights.h (rl_pilot.py export).
