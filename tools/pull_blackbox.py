@@ -3,13 +3,16 @@
 
 The drone must be on, parked, and on the same WiFi as the Mac (src/secrets.h). It keeps the last
 ~10 flights in flash, so this works any time later, e.g. after flying outdoors without WiFi.
-Flights already pulled are skipped. Standard library only.
+Flights already pulled are skipped. The drone restarts its flight numbers when the record format changes,
+so files are named by format: flight-NNNN (v1), v2-flight-NNNN, v3-flight-NNNN. Standard library only.
 
     python3 tools/pull_blackbox.py                 # from stampfly.local
     python3 tools/pull_blackbox.py --host 192.168.1.42
     python3 tools/pull_blackbox.py --decode FILE   # re-decode a saved .bin
 
-Per flight: flight-NNNN.bin (raw), flight-NNNN.csv (25 Hz samples), flight-NNNN-events.txt (log lines).
+Per flight: .bin (raw), .csv (25 Hz samples), -events.txt (log lines).
+v3 adds every sensor: accelerometer (g), barometer (Pa, deg C, and baro_alt_m: height change from the
+first sample, from pressure alone), raw bottom/front ToF in mm.
 Format: experiments/2026-12-stampfly/src/blackbox.cpp.
 """
 import argparse
@@ -23,28 +26,39 @@ import urllib.request
 OUT_DIR = pathlib.Path(__file__).resolve().parent.parent / "logs" / "blackbox"
 HEADER = struct.Struct("<IHHHHIIII16s20s")
 SAMPLE_V1 = struct.Struct("<IBBhhhhhhhhHBBBBbbbB")
-SAMPLE = struct.Struct("<IBBhhhhhhhhHBBBBbbbBBb")  # v2: + below_cm, stick_r
+SAMPLE_V2 = struct.Struct("<IBBhhhhhhhhHBBBBbbbBBb")  # v2: + below_cm, stick_r
+SAMPLE = struct.Struct("<IBBhhhhhhhhHBBBBbbbBBbhhhHhHH")  # v3: + ax ay az, baro, baro_c, below_mm, front_mm
 MAGIC = 0x42424653
 MODES = {0: "INIT", 1: "CAL", 2: "FLY", 3: "PARK", 4: "LOG", 5: "LAND", 6: "FLIP"}
 COLUMNS = ["t", "mode", "link", "undervolt", "roll", "pitch", "yaw", "p", "q", "r", "alt", "alt_ref", "vbat",
-           "m_fr", "m_fl", "m_rr", "m_rl", "stick_x", "stick_y", "stick_z", "front_cm", "below_cm", "stick_r"]
+           "m_fr", "m_fl", "m_rr", "m_rl", "stick_x", "stick_y", "stick_z", "front_cm", "below_cm", "stick_r",
+           "ax", "ay", "az", "baro_pa", "baro_c", "baro_alt_m", "below_mm", "front_mm"]
 
 
 def decode(raw: bytes, stem: pathlib.Path) -> str:
     magic, version, sample_size, rate, flags, seq, n, ev_len, t0, fw, _ = HEADER.unpack_from(raw)
-    fmt = {SAMPLE_V1.size: SAMPLE_V1, SAMPLE.size: SAMPLE}.get(sample_size)
+    fmt = {SAMPLE_V1.size: SAMPLE_V1, SAMPLE_V2.size: SAMPLE_V2, SAMPLE.size: SAMPLE}.get(sample_size)
     if magic != MAGIC or fmt is None:
         raise ValueError(f"{stem}: not a black box record (version {version})")
     with stem.with_suffix(".csv").open("w", newline="") as f:
         w = csv.writer(f)
         w.writerow(COLUMNS)
+        p0 = None
         for i in range(n):
             v = fmt.unpack_from(raw, HEADER.size + i * fmt.size)
             (t, mode, fl, roll, pitch, yaw, p, q, r, alt, ref, mv, fr, fl_, rr, rl, sx, sy, sz, front) = v[:20]
-            below, sr = (v[20], v[21] / 100) if fmt is SAMPLE else ("", "")
+            below, sr = (v[20], v[21] / 100) if fmt is not SAMPLE_V1 else ("", "")
+            extra = [""] * 8
+            if fmt is SAMPLE:
+                ax, ay, az, baro, baro_c, below_mm, front_mm = v[22:]
+                pa = 80000 + baro / 2 if baro else None
+                if pa and p0 is None:
+                    p0 = pa
+                balt = f"{44330 * (1 - (pa / p0) ** 0.1903):.3f}" if pa else ""
+                extra = [ax / 1000, ay / 1000, az / 1000, pa or "", baro_c / 100, balt, below_mm, front_mm]
             w.writerow([f"{(t - t0) / 1000:.2f}", MODES.get(mode, mode), fl & 1, (fl >> 1) & 1,
                         roll / 100, pitch / 100, yaw / 100, p / 10, q / 10, r / 10, alt / 1000, ref / 1000,
-                        mv / 1000, fr, fl_, rr, rl, sx / 100, sy / 100, sz / 100, front, below, sr])
+                        mv / 1000, fr, fl_, rr, rl, sx / 100, sy / 100, sz / 100, front, below, sr, *extra])
     events = raw[HEADER.size + n * fmt.size:][:ev_len].decode("utf-8", "replace")
     # Event lines carry the drone's millis(); make them relative to the first sample like the CSV
     lines = []
@@ -77,13 +91,14 @@ def main() -> None:
     flights = index.get("flights", [])
     print(f"drone fw {index.get('fw')}, {len(flights)} flights stored")
     for fl in sorted(flights, key=lambda f: f["seq"]):
-        stem = OUT_DIR / f"flight-{fl['seq']:04d}"
-        if stem.with_suffix(".bin").exists():
-            continue
         with urllib.request.urlopen(f"{base}/flight?seq={fl['seq']}", timeout=60) as r:
             raw = r.read()
         if len(raw) != fl["bytes"]:
             print(f"flight {fl['seq']}: short download ({len(raw)} of {fl['bytes']} bytes), skipped")
+            continue
+        version = HEADER.unpack_from(raw)[1]
+        stem = OUT_DIR / (f"flight-{fl['seq']:04d}" if version == 1 else f"v{version}-flight-{fl['seq']:04d}")
+        if stem.with_suffix(".bin").exists():
             continue
         stem.with_suffix(".bin").write_bytes(raw)
         print(decode(raw, stem), "->", stem.with_suffix(".csv").relative_to(OUT_DIR.parent.parent))

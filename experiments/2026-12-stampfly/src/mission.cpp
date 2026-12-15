@@ -1,7 +1,7 @@
 // Autonomous hop mission and failsafes. See mission.hpp.
 //
 // Hop: take off to P_alt, hold altitude, land by itself after CLIMB_MS + P_hover.
-// Manual: once the app sends a non-zero stick, the hop timer is off and MANUAL_MAX_MS caps the flight.
+// Manual: once the app sends a non-zero stick, the hop timer is off and it flies until landed.
 // Hop always calibrates first, on the ground: re-runs the gyro calibration, then measures how far
 // "level" is off and subtracts it from roll/pitch. So hop only from flat ground.
 // Obstacle stop: forward stick is ignored when the front ToF sees something within FRONT_STOP_MM,
@@ -25,12 +25,10 @@
 
 #define CLIMB_MS           3000
 #define TILT_KILL_DEG      60.0f
-#define CEILING_M          1.8f
+#define CEILING_M          1.5f  // distance to whatever is below (no floor height over furniture)
 #define MIN_TAKEOFF_VOLT   3.7f
-#define ALT_REF_CAP        1.5f
 #define TOUCHDOWN_M        0.12f  // pilot going down and this close to whatever is below -> land on it
 #define TOUCHDOWN_LOOPS    100    // for 0.25 s
-#define MANUAL_MAX_MS      60000
 #define FRONT_STOP_MM      400
 #define FRONT_BACKOFF_MM   250
 #define FRONT_CLEAR_MM     500   // hysteresis: "clear" only beyond this
@@ -47,9 +45,10 @@ void motor_stop(void);
 extern uint16_t OffsetCounter;
 
 static volatile uint8_t Request  = REQ_NONE;
-static volatile float P_alt      = 0.50f;
-static volatile float P_hover    = 15.0f;  // untouched hop hovers this long, then lands. Any control = manual (60 s cap)
+static volatile float P_alt      = 0.60f;
+static volatile float P_hover    = 15.0f;  // untouched hop hovers this long, then lands. Any control = manual (no time limit)
 static uint32_t Flight_start_ms  = 0;
+volatile bool Hop_climbing        = false;  // takeoff climb under way: the only automatic climb
 static uint8_t Last_mode         = 255;
 static volatile bool Manual      = false;
 static int Trim_count            = -1;  // -1 idle, else loops spent parked since calibration started
@@ -73,10 +72,10 @@ static float tilt_deg(void) {
     return fmaxf(fabsf(Roll_angle), fabsf(Pitch_angle)) * (float)RAD_TO_DEG;
 }
 
-// Pilot is taking it down (target below the drone) and it is about to touch the floor, a bed or a table
+// Pilot is holding down and it is about to touch the floor, a bed or a table
 static bool touchdown(void) {
     static uint16_t count = 0;
-    const bool going_down = Alt_ref < Altitude2 - 0.05f && millis() - Flight_start_ms > CLIMB_MS;
+    const bool going_down = Stick_input[2] <= -0.2f && millis() - Flight_start_ms > CLIMB_MS;
     count = (going_down && Clearance < TOUCHDOWN_M) ? count + 1 : 0;
     return count >= TOUCHDOWN_LOOPS;
 }
@@ -117,7 +116,7 @@ void mission_set_param(const char *key, float v) {
 void mission_manual_input(void) {
     if (!Manual && Mode == FLIGHT_MODE) {
         Manual = true;
-        link_log('I', "manual control: hop timer off, %d s limit", MANUAL_MAX_MS / 1000);
+        link_log('I', "manual control: hop timer off");
     }
 }
 
@@ -128,6 +127,7 @@ static void start_flight(void) {
     Mode            = FLIGHT_MODE;
     Alt_ref         = P_alt;
     Flight_start_ms = millis();
+    Hop_climbing    = true;
     link_log('I', "takeoff: hop to %.2f m, hover %.0f s", (float)P_alt, (float)P_hover);
 }
 
@@ -199,14 +199,14 @@ void mission_update(void) {
     } else if (airborne && tilt_deg() > TILT_KILL_DEG) {
         kill("tilt over 60 deg");
     } else if (Mode == FLIGHT_MODE) {
+        if (Hop_climbing && (millis() - Flight_start_ms > CLIMB_MS || Altitude2 > Alt_ref - 0.05f))
+            Hop_climbing = false;
         if (req == REQ_LAND)
             land("land command");
         else if (!rc_isconnected())
             land("link lost");
         else if (!Manual && millis() - Flight_start_ms > CLIMB_MS + (uint32_t)(P_hover * 1000.0f))
             land("hop complete");
-        else if (Manual && millis() - Flight_start_ms > MANUAL_MAX_MS)
-            land("flight time limit");
         else if (Altitude2 > CEILING_M)
             land("above ceiling");
         else if (touchdown())
@@ -261,10 +261,6 @@ void mission_update(void) {
             link_log('E', "motors cut: jolt over 2 g (stock over-G protection)");
         link_log('I', "mode %s -> %s (alt %.2f m, bat %.2f V)", Last_mode == 255 ? "-" : mode_name(Last_mode),
                  mode_name(Mode), (float)Altitude2, (float)Voltage);
-        if (Mode == PARKING_MODE && (Last_mode == FLIGHT_MODE || Last_mode == AUTO_LANDING_MODE)) {
-            const bool saved = hover_scale_save();
-            link_log('I', "hover thrust learned: %.0f%% of model%s", (float)Hover_scale * 100.0f, saved ? " (saved)" : "");
-        }
         Last_mode = Mode;
     }
 }

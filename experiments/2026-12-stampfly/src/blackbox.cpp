@@ -1,6 +1,6 @@
 // Black box flight recorder.
 //
-// The 400 Hz loop records a 32-byte sample at 25 Hz into a RAM ring, always. Log lines go to a
+// The 400 Hz loop records a 48-byte sample at 25 Hz into a RAM ring, always. Log lines go to a
 // second ring. Each flight (from 5 s before takeoff to 2 s after it ends) is saved to the flash
 // "spiffs" partition, which this firmware does not use otherwise. Saving happens only on the
 // ground: writing flash stalls both CPU cores, which the flight loop must never see. Takeoff is
@@ -17,8 +17,9 @@
 #include "flight_control.hpp"
 #include "rc.hpp"
 #include "sensor.hpp"
+#include "baro.hpp"
 
-#define SAMPLE_DIVIDER 16     // 400 Hz / 16 = 25 Hz: about 60 s fits in RAM (the manual flight limit)
+#define SAMPLE_DIVIDER 16     // 400 Hz / 16 = 25 Hz: about 60 s fits in RAM (longer flights keep the last 60 s)
 #define SAMPLE_HZ      (400 / SAMPLE_DIVIDER)
 #define PREROLL_S      5      // keep this much from before takeoff (covers the calibration)
 #define TAIL_MS        2000   // and this much after the flight ends
@@ -27,7 +28,7 @@
 #define HEAP_RESERVE   (80 * 1024)  // left for WiFi and BLE
 #define SECTOR         4096
 #define BB_MAGIC       0x42424653u  // "SFBB"
-#define BB_VERSION     2  // 2: + below_cm, sr (34-byte samples)
+#define BB_VERSION     3  // 2: + below_cm, sr (34 bytes). 3: + accel, barometer, raw ToF mm (48 bytes)
 
 // Keep in sync with tools/pull_blackbox.py
 struct __attribute__((packed)) Sample {
@@ -43,8 +44,12 @@ struct __attribute__((packed)) Sample {
     uint8_t front_cm;               // front ToF, capped at 255
     uint8_t below_cm;               // bottom ToF raw (Clearance), capped at 255: alt_mm is room height
     int8_t sr;                      // turn button * 100
+    int16_t ax, ay, az;             // accelerometer, g * 1000 (body frame, filtered)
+    uint16_t baro;                  // pressure: (Pa - 80000) * 2, 0 = no barometer
+    int16_t baro_c;                 // barometer temperature, deg C * 100
+    uint16_t below_mm, front_mm;    // raw ToF readings, mm (0 = no reading)
 };
-static_assert(sizeof(Sample) == 34, "sample must stay 34 bytes");
+static_assert(sizeof(Sample) == 48, "sample must stay 48 bytes");
 
 struct __attribute__((packed)) Header {
     uint32_t magic;
@@ -106,6 +111,13 @@ void blackbox_sample(void) {
     s.front_cm = (uint8_t)constrain(Front_mm / 10, 0, 255);
     s.below_cm = (uint8_t)constrain(Clearance * 100.0f, 0.0f, 255.0f);
     s.sr       = stick8(Stick[RUDDER]);
+    s.ax       = clamp16(Accel_x * 1000.0f);
+    s.ay       = clamp16(Accel_y * 1000.0f);
+    s.az       = clamp16(Accel_z * 1000.0f);
+    s.baro     = Baro_pa > 0 ? (uint16_t)constrain((Baro_pa - 80000.0f) * 2.0f, 1.0f, 65535.0f) : 0;
+    s.baro_c   = clamp16(Baro_c * 100.0f);
+    s.below_mm = (uint16_t)constrain((int)RawRange, 0, 65535);
+    s.front_mm = (uint16_t)constrain((int)RawRangeFront, 0, 65535);
     Head = Head + 1;
 }
 
@@ -332,7 +344,7 @@ void blackbox_init(void) {
         });
     }
     Next_seq = newest + 1;
-    link_log('I', "black box: %lu s of flight at %d Hz in RAM, %lu flights stored", (unsigned long)(Ring_cap / SAMPLE_HZ),
-             SAMPLE_HZ, (unsigned long)n);
+    link_log('I', "black box: %lu s of flight at %d Hz in RAM, %lu flights stored, barometer %s",
+             (unsigned long)(Ring_cap / SAMPLE_HZ), SAMPLE_HZ, (unsigned long)n, Baro_pa > 0 ? "ok" : "missing");
     xTaskCreatePinnedToCore(task_blackbox, "TaskBlackbox", 1024 * 6, NULL, 1, NULL, 0);
 }

@@ -14,10 +14,10 @@ Based on [m5stack/M5StampFly](https://github.com/m5stack/M5StampFly) (MIT, origi
 ## Behaviour
 | Trigger | Result |
 |---|---|
-| **Hop** in the app | Calibrates first on the ground (about 3.5 s, app shows PREPARING: keep it flat and still), then spins up (about 2.5 s), takes off to 0.50 m, hovers 15 s, lands by itself. Touch any control and it stays up under your control (60 s cap). Land or Kill during PREPARING cancels the takeoff |
+| **Hop** in the app | Calibrates first on the ground (about 3.5 s, app shows PREPARING: keep it flat and still), then spins up (about 2.5 s), takes off to 0.60 m, hovers 15 s, lands by itself. Touch any control and it stays up under your control until you land. Land or Kill during PREPARING cancels the takeoff |
 | **Land** | Auto landing (descends about 0.15 m/s) |
 | **Kill** (hold) | Motors off immediately |
-| **Drag pad** / **▲ ▼** while flying | Tilts up to about 5° toward the drag (gentle mode); ▲ ▼ move the target height (max 1.0 m). Release = level and hover (it will drift: no position hold yet). The first stick input turns the hop timer off; flights are then capped at 60 s |
+| **Drag pad** / **▲ ▼** while flying | Tilts up to about 5° toward the drag (gentle mode); ▲ ▼ move the target height (max 1.0 m). Release = level and hover (it will drift: no position hold yet). The first stick input turns the hop timer off |
 | No heartbeat from the app for 0.5 s (app closed, phone locked, out of range) | Auto landing |
 | Something within 0.40 m in front (front ToF, about 10 Hz in flight) | Forward drag ignored; within 0.25 m it tilts back gently. Front only: sides and back are unprotected, thin things (cables, chair legs) may be missed |
 | Tilt over 60° | Motors off |

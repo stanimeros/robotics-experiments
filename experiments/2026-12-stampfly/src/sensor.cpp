@@ -24,6 +24,7 @@
  */
 
 #include "sensor.hpp"
+#include "baro.hpp"
 #include "imu.hpp"
 #include "tof.hpp"
 #include "flight_control.hpp"
@@ -65,25 +66,6 @@ volatile float Altitude        = 0.0f;
 volatile float Altitude2       = 0.0f;
 volatile float Clearance       = 0.0f;  // real distance to whatever is below (m), furniture included
 
-// Room height, not distance to whatever is below. The bottom ToF only measures the distance straight down, so
-// over a bed the drone held 1 m above the mattress and climbed on its own (black box flight 14).
-// A bed edge is not one jump: the laser footprint slides onto it, so the reading slides 0.4 m in ~0.4 s, a few
-// cm per sample (flight 19: 0.96 -> 0.54 m). So look at the change over TERRAIN_WINDOW samples (~0.17 s) and
-// subtract how far the drone really moved by the accelerometer (Inertial_mm: the height estimate itself follows the
-// laser and cannot tell). A real climb or sink shows in both; more than TERRAIN_STEP_MM left over is an object
-// below: it goes into Terrain_offset_mm and the height stays continuous. (Not the commanded climb: in flight 12 it
-// really sank 0.5 m while asking to climb.) Off during takeoff and near the ground. Landing and touchdown use
-// Clearance, so it still lands on top of the bed.
-#define TERRAIN_STEP_MM        80
-#define TERRAIN_WINDOW         5     // samples (30 Hz)
-#define TERRAIN_SETTLE_SAMPLES 105   // ~3.5 s after the motors start: takeoff climb done
-#define TERRAIN_MIN_MM         150   // below this: ground effect, landing, touchdown
-#define TERRAIN_TRUST_MM       1150  // above this the ToF is near its ~1.25 m limit and is not trusted
-#define TERRAIN_OFFSET_MAX     1000
-#define TERRAIN_VEL_TAU        1.0f  // s: the accelerometer speed is pulled to the estimate this slowly
-static int16_t Terrain_offset_mm = 0;
-static float Inertial_vel = 0.0f;    // m/s, accelerometer-driven climb speed
-static float Inertial_mm  = 0.0f;    // integrated climb, only differences over a window are used
 volatile float Alt_velocity    = 0.0f;
 volatile float Az              = 0.0;
 volatile float Az_bias         = 0.0;
@@ -169,6 +151,7 @@ void sensor_init() {
     Drone_ahrs.begin(400.0);
     ina3221.begin(&Wire1);
     ina3221.reset();
+    baro_init();
     voltage_filter.set_parameter(0.005, 0.0025);
 
     uint16_t cnt = 0;
@@ -344,40 +327,6 @@ float sensor_read(void) {
                     old_range[1]    = Range;
                 }
 
-                // Terrain steps (see TERRAIN_STEP_MM)
-                static int16_t hist[TERRAIN_WINDOW + 1];  // hist[0] newest
-                static float moved[TERRAIN_WINDOW + 1];   // Inertial_mm at each sample
-                static uint8_t hist_n           = 0;
-                static uint16_t airborne_samples = 0;
-                const bool airborne = Mode == FLIGHT_MODE || Mode == AUTO_LANDING_MODE;
-                if (!airborne) {
-                    Terrain_offset_mm = 0;
-                    hist_n            = 0;
-                    airborne_samples  = 0;
-                } else {
-                    if (airborne_samples < 0xFFFF) airborne_samples++;
-                    for (int i = TERRAIN_WINDOW; i > 0; i--) {
-                        hist[i]  = hist[i - 1];
-                        moved[i] = moved[i - 1];
-                    }
-                    hist[0]  = Range;
-                    moved[0] = Inertial_mm;
-                    if (hist_n < TERRAIN_WINDOW + 1) hist_n++;
-                    const bool trusted = Range > TERRAIN_MIN_MM && Range < TERRAIN_TRUST_MM &&
-                                         hist[TERRAIN_WINDOW] > TERRAIN_MIN_MM && hist[TERRAIN_WINDOW] < TERRAIN_TRUST_MM;
-                    if (airborne_samples > TERRAIN_SETTLE_SAMPLES && hist_n > TERRAIN_WINDOW && trusted) {
-                        const float real_mm = moved[0] - moved[TERRAIN_WINDOW];
-                        const int16_t step  = (int16_t)((Range - hist[TERRAIN_WINDOW]) - real_mm);
-                        if (abs(step) > TERRAIN_STEP_MM) {
-                            Terrain_offset_mm =
-                                constrain(Terrain_offset_mm - step, -TERRAIN_OFFSET_MAX, TERRAIN_OFFSET_MAX);
-                            hist_n = 1;  // measure the rest of the edge from here
-                            link_log('I', "%s below: %+.2f m, height kept", step < 0 ? "object" : "edge",
-                                     -step / 1000.0f);
-                        }
-                    }
-                }
-
                 // USBSerial.printf("%9.6f, %9.6f, %9.6f, %9.6f, %9.6f\r\n",Elapsed_time,Altitude/1000.0,  Altitude2,
                 // Alt_velocity,-(Accel_z_raw - Accel_z_offset)*9.81/(-Accel_z_offset));
             }
@@ -385,7 +334,7 @@ float sensor_read(void) {
             dcnt++;
 
         Clearance = (float)Range / 1000.0f;
-        Altitude  = alt_filter.update((float)(Range + Terrain_offset_mm) / 1000.0f, Interval_time);
+        Altitude  = alt_filter.update((float)Range / 1000.0f, Interval_time);
         if (first_flag == 1)
             EstimatedAltitude.update(Altitude, Az, Interval_time);
         else
@@ -399,15 +348,6 @@ float sensor_read(void) {
         if (Range0flag > RNAGE0FLAG_MAX) Range0flag = RNAGE0FLAG_MAX;
         Alt_velocity = EstimatedAltitude.Velocity;
         Az_bias      = EstimatedAltitude.Bias;
-        // Accelerometer climb speed for the terrain check, pulled slowly (TERRAIN_VEL_TAU) to the estimate so the
-        // accelerometer bias cannot run away, but too slowly to follow a bed edge (~0.3 s)
-        if (Mode == FLIGHT_MODE || Mode == AUTO_LANDING_MODE) {
-            Inertial_vel += ((Az - Az_bias) + (Alt_velocity - Inertial_vel) / TERRAIN_VEL_TAU) * Interval_time;
-            Inertial_mm += Inertial_vel * Interval_time * 1000.0f;
-        } else {
-            Inertial_vel = 0.0f;
-            Inertial_mm  = 0.0f;
-        }
         // USBSerial.printf("Sens=%f Az=%f Altitude=%f Velocity=%f Bias=%f\n\r",Altitude, Az, Altitude2, Alt_velocity,
         // Az_bias);
     }
@@ -422,6 +362,7 @@ float sensor_read(void) {
 
     // Battery voltage check
     Voltage   = ina3221.getVoltage(INA3221_CH2);
+    baro_update();
     filterd_v = voltage_filter.update(Voltage, Control_period);
 
     if (Under_voltage_flag != UNDER_VOLTAGE_COUNT) {

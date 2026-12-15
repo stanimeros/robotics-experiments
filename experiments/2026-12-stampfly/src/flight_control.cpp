@@ -48,7 +48,6 @@
 #include "mission.hpp"
 #include "ota.hpp"
 #include "blackbox.hpp"
-#include <Preferences.h>
 
 // モータPWM出力Pinのアサイン
 // Motor PWM Pin
@@ -214,6 +213,9 @@ uint8_t Alt_flag       = 0;
 
 // 速度目標Z
 float Z_dot_ref = 0.0f;
+#define PILOT_VZ_MPS 0.4f  // climb/sink speed at full up/down button; raise for snappier
+#define HOLD_CLIMB_MAX_ERR 0.15f  // m: height hold climbs back from drift up to this; more = furniture, no climb
+#define HOLD_CLIMB_MPS     0.10f  // and only this fast
 
 // 高度目標
 const float Alt_ref0   = 0.5f;
@@ -225,7 +227,6 @@ uint8_t last_ahrs_reset_flag = 0;
 // Function declaration
 void init_pwm();
 void control_init();
-static void hover_scale_load(void);
 void variable_init(void);
 void get_command(void);
 void angle_control(void);
@@ -589,7 +590,6 @@ uint8_t judge_mode_change(void) {
 //  p_pid.set_parameter(2.5, 10.0, 0.45, 0.01, 0.001);
 
 void control_init(void) {
-    hover_scale_load();
     // Rate control
     p_pid.set_parameter(Roll_rate_kp, Roll_rate_ti, Roll_rate_td, Roll_rate_eta,
                         Control_period);  // Roll rate control gain
@@ -634,39 +634,13 @@ float get_trim_duty(float voltage) {
     return -0.2448f * voltage + 1.5892f;
 }
 
-// Hover thrust learning. get_trim_duty() is the maker's model; this drone hovered on 96-99% of it
-// (black box flights 8-12), so every takeoff ramped to too much thrust and overshot 0.4 -> 0.63 m.
-// While hovering steadily the drone measures what it really needs (rate_control) and corrects the model.
-// Saved in flash after each landing and loaded at boot, so even the first takeoff on a fresh battery
-// starts right. Also follows a bent prop or a heavier battery.
-volatile float Hover_scale = 1.0f;     // real hover thrust / get_trim_duty()
-static uint32_t Hover_learn_loops = 0; // steady-hover loops since the last save
-#define HOVER_LEARN_RATE  0.0005f      // per 400 Hz loop: settles in about 5 s of steady hover
-#define HOVER_SCALE_MIN   0.85f
-#define HOVER_SCALE_MAX   1.15f
+// Hover thrust. get_trim_duty() is the maker's model; this drone hovers on 97% of it (learned in flight,
+// black box flights 8-19 and v2 1-4, always 97-99%). Without it every takeoff ramped to too much thrust
+// and overshot 0.4 -> 0.63 m. Lower it if takeoffs overshoot, raise it if they sag.
+#define HOVER_SCALE 0.97f
 
 static float hover_duty(float voltage) {
-    return get_trim_duty(voltage) * Hover_scale;
-}
-
-static void hover_scale_load(void) {
-    Preferences prefs;
-    if (!prefs.begin("stampfly", false)) return;
-    const float v = prefs.getFloat("hover", 1.0f);
-    prefs.end();
-    if (v >= HOVER_SCALE_MIN && v <= HOVER_SCALE_MAX) Hover_scale = v;
-}
-
-// Called once the drone is parked (motors off): a flash write takes a few ms.
-// Saves only if this flight had at least 2 s of steady hover to learn from. Returns true if saved.
-bool hover_scale_save(void) {
-    if (Hover_learn_loops < 800) return false;
-    Hover_learn_loops = 0;
-    Preferences prefs;
-    if (!prefs.begin("stampfly", false)) return false;
-    prefs.putFloat("hover", Hover_scale);
-    prefs.end();
-    return true;
+    return get_trim_duty(voltage) * HOVER_SCALE;
 }
 
 float get_rate_ref(float x) {
@@ -958,15 +932,6 @@ void rate_control(void) {
             if (Thrust_command / BATTERY_VOLTAGE > Thrust0 * 1.15f) Thrust_command = BATTERY_VOLTAGE * Thrust0 * 1.15f;
             if (Thrust_command / BATTERY_VOLTAGE < Thrust0 * 0.85f) Thrust_command = BATTERY_VOLTAGE * Thrust0 * 0.85f;
 
-            // Learn the hover thrust: only in a steady hover (at the target, not climbing, no sticks)
-            if (Mode == FLIGHT_MODE && Auto_takeoff_counter >= 1000 && Altitude2 > 0.2f &&
-                fabsf(Alt_velocity) < 0.1f && fabsf(Alt_ref - Altitude2) < 0.1f && Stick_input[0] == 0.0f &&
-                Stick_input[1] == 0.0f && Stick_input[2] == 0.0f) {
-                const float ratio = Thrust_command / BATTERY_VOLTAGE / get_trim_duty(Voltage);
-                Hover_scale       = constrain(Hover_scale + HOVER_LEARN_RATE * (ratio - Hover_scale),
-                                              HOVER_SCALE_MIN, HOVER_SCALE_MAX);
-                Hover_learn_loops++;
-            }
         } else if (Mode == AUTO_LANDING_MODE) {
             z_dot_err      = -0.15 - Alt_velocity;
             Thrust_command = Thrust_filtered.update(
@@ -1100,6 +1065,30 @@ void angle_control(void) {
         }
         alt_err = Alt_ref - Altitude2;
         if (Alt_flag >= 1) Z_dot_ref = alt_pid.update(alt_err, Interval_time);
+        // Up/down buttons set the climb speed directly (the old way moved a target that the slow height loop
+        // chased: ~0.15 m/s and late). On release it holds where it is.
+        // No big automatic climb: the height is the distance to whatever is below, so over a bed it reads 0.6 m
+        // "too low" and holding it flew into the ceiling (black box v2 flight 4). Height hold may climb back
+        // only from small drift (HOLD_CLIMB_MAX_ERR, gently); a bigger jump is furniture and it just holds.
+        if (Mode == FLIGHT_MODE && !Hop_climbing) {
+            static bool was_moving = false;
+            const float z          = Stick_input[2];  // -1..1 from the app
+            const bool moving      = fabsf(z) >= 0.2f;
+            if (moving) {
+                Z_dot_ref = PILOT_VZ_MPS * z;
+                if (z > 0 && Altitude2 >= ALT_REF_CAP) Z_dot_ref = 0.0f;
+                Alt_ref = Altitude2;
+                alt_pid.reset();
+            } else {
+                if (was_moving) {
+                    Alt_ref = Altitude2;
+                    alt_pid.reset();
+                }
+                if (Z_dot_ref > 0.0f)
+                    Z_dot_ref = (Alt_ref - Altitude2 < HOLD_CLIMB_MAX_ERR) ? fminf(Z_dot_ref, HOLD_CLIMB_MPS) : 0.0f;
+            }
+            was_moving = moving;
+        }
 
         if (Control_mode == ANGLECONTROL) {
             // Angle Control
