@@ -36,7 +36,8 @@ LIM_RP = 0.20          # roll / pitch push: duty difference per motor
 LIM_Y = 0.15           # yaw push
 I_TAU = 2.0            # s, height integral
 TILT_I_TAU = 1.0       # s, tilt error integrals (off-centre weight, calibration error)
-N_OBS, N_ACT = 21, 4
+N_OBS, N_ACT = 22, 4
+YAW_I_TAU = 1.0        # s, heading error integral
 
 
 def wrap(a):
@@ -57,6 +58,7 @@ class Pilot:
         self.integ = np.zeros(n)
         self.ir = np.zeros(n)
         self.ip = np.zeros(n)
+        self.iy = np.zeros(n)
         self.yaw_hold = np.zeros(n)
         self.was_press = np.zeros(n, bool)
         self.braking = np.zeros(n, bool)
@@ -67,7 +69,7 @@ class Pilot:
     def reset(self, m, s):
         self.z_hold[m] = s.z_est[m]
         self.yaw_hold[m] = s.yaw_m[m]
-        for a in (self.integ, self.ir, self.ip, self.brake_t):
+        for a in (self.integ, self.ir, self.ip, self.iy, self.brake_t):
             a[m] = 0
         self.was_press[m] = self.braking[m] = False
         self.a_prev[m] = 0
@@ -87,6 +89,7 @@ class Pilot:
         turning = s.stick_r != 0
         self.yaw_hold = np.where(turning, s.yaw_m, self.yaw_hold)
         eh = wrap(self.yaw_hold - s.yaw_m)
+        self.iy = np.where(turning, 0.0, self.iy + (np.clip(eh, -0.2, 0.2) - self.iy) * dt / YAW_I_TAU)
         # height, like the firmware: the target follows the drone while the button is held and while braking after it
         pressing = np.abs(s.stick) >= 0.2
         released = self.was_press & ~pressing
@@ -107,7 +110,7 @@ class Pilot:
             s.stick_r, np.clip(eh / 0.5, -3, 3),
             np.clip(e / 0.3, -3, 3), np.clip(s.vz_est_n / 0.5, -3, 3), vz_cmd / sim.PILOT_VZ,
             following.astype(float), self.integ / 0.1, (s.vmeas - 3.8) / 0.3,
-            self.ir / 0.05, self.ip / 0.05], 1), self.a_prev], 1).astype(np.float32)
+            self.ir / 0.05, self.ip / 0.05, self.iy / 0.05], 1), self.a_prev], 1).astype(np.float32)
 
     def to_duty(self, a, s):
         a = np.clip(a, -1, 1)
@@ -139,8 +142,8 @@ def apply_issues(s, m, d, rng):
     idx = rng.integers(0, 4, k)
     km[np.arange(k)[weak], idx[weak]] *= rng.uniform(0.75, 0.9, weak.sum())
     s.k_mot[m] = km
-    s.r_bat[m] *= rng.uniform(1, 1 + 2 * d, k)                                  # battery sags harder
-    s.v_oc[m] = np.where(rng.random(k) < 0.3 * d, rng.uniform(3.4, 3.6, k), s.v_oc[m])  # tired battery
+    s.r_bat[m] *= rng.uniform(1, 1 + 0.5 * d, k)                                # battery sags harder (real: <= 1.5x)
+    s.v_oc[m] = np.where(rng.random(k) < 0.3 * d, rng.uniform(3.5, 3.65, k), s.v_oc[m])  # tired battery (real flights to 3.43 V loaded)
     s.off_r[m] = np.radians(rng.uniform(-2, 2, k) * d)                          # level calibration error
     s.off_p[m] = np.radians(rng.uniform(-2, 2, k) * d)
     s.air_sd[m] *= rng.uniform(0.5, 1 + d, k)                                   # air
@@ -183,15 +186,16 @@ class PilotEnv(VecEnv):
         obs = c.obs(s)
         er, ep, eh, e, vz_cmd = c._e
         turning = s.stick_r != 0
-        yaw_err = np.where(turning, np.abs(s.r - S.YAW_TURN_RATE * s.stick_r) / 1.5, np.abs(eh) / 0.3)
-        rew = (1.0
-               - 0.5 * (np.abs(er) + np.abs(ep)) / 0.05          # tilt follows the stick (0.05 rad ~ 3 deg)
-               - 0.3 * np.minimum(yaw_err, 3)                    # turn rate / heading hold
-               - np.abs(e) / 0.15 - np.abs(s.vz - vz_cmd) / 0.3  # height
-               - 0.02 * (np.abs(s.p) + np.abs(s.q))              # no wobble
-               - 0.5 * np.abs(a - c.a_prev).sum(1)               # smooth motors
-               - 0.05 * (a ** 2).sum(1))
-        rew = np.maximum(rew, -5) - 200 * crashed
+        yaw_err = np.where(turning, np.abs(s.r - S.YAW_TURN_RATE * s.stick_r) / 1.0, np.abs(eh) / 0.1)
+        # Each term ~1 when clearly off. Reward = exp(-cost/2): always 0..1, so staying up always pays more than
+        # crashing (round 1's mostly negative reward made an early crash the cheaper way out).
+        cost = ((np.abs(er) + np.abs(ep)) / 0.1                  # tilt follows the stick (6 deg total ~ 1)
+                + np.minimum(yaw_err, 3)                         # turn rate / heading hold
+                + 1.5 * (np.abs(e) / 0.15 + np.abs(s.vz - vz_cmd) / 0.3)  # height
+                + 0.01 * (np.abs(s.p) + np.abs(s.q))             # no wobble
+                + 0.5 * np.abs(a - c.a_prev).sum(1)              # smooth motors
+                + 0.05 * (a ** 2).sum(1))
+        rew = np.exp(-0.5 * cost) - 50 * crashed
         c.a_prev = a
         self.ep_ret += rew
         self.ep_len += 1
@@ -339,7 +343,7 @@ def run(ctl, n=128, seed=7, randomize=True, d=0.0, hits=False, seconds=EPISODE_S
     c.reset(m, s)
     w = mlp_weights() if ctl == "nn" else None
     crashed = np.zeros(n, bool)
-    tilt, head, hgt = [], [], []
+    tilt, head, hgt, refs, angs = [], [], [], [], []
     target = None
     for k in range(int(seconds * S.LOOP_HZ)):
         s.pilot()
@@ -357,19 +361,24 @@ def run(ctl, n=128, seed=7, randomize=True, d=0.0, hits=False, seconds=EPISODE_S
         if k % PERIOD == 0 and k > 0.5 * S.LOOP_HZ:
             rr, pp = c.targets(s)
             tilt.append(np.where(crashed, np.nan, np.degrees(np.hypot(rr - s.roll, pp - s.pitch))))
+            refs.append(np.where(np.r_[crashed, crashed], np.nan, np.r_[rr, pp]))
+            angs.append(np.where(np.r_[crashed, crashed], np.nan, np.r_[s.roll, s.pitch]))
             head.append(np.where(crashed | (s.stick_r != 0), np.nan, np.degrees(np.abs(c._e[2]))))
             hgt.append(np.where(crashed, np.nan, 100 * np.abs(c._e[3])))
     rms = lambda x: np.sqrt(np.nanmean(np.square(np.array(x))))
-    return dict(tilt=rms(tilt), heading=rms(head), height=rms(hgt), crashes=int(crashed.sum()))
+    rf, an = np.array(refs).ravel(), np.array(angs).ravel()
+    ok = np.isfinite(rf) & np.isfinite(an) & (np.abs(rf) > np.radians(2))  # while the stick asks for some tilt
+    follow = np.sum(rf[ok] * an[ok]) / np.sum(rf[ok] ** 2)  # how much of the asked tilt it reaches
+    return dict(tilt=rms(tilt), heading=rms(head), height=rms(hgt), follow=follow, crashes=int(crashed.sum()))
 
 
 def compare():
-    print(f"{'':42s} {'tilt err':>9s} {'heading':>8s} {'height':>8s} {'crashes':>8s}   (128 drones x 10 s each)")
+    print(f"{'':42s} {'tilt err':>9s} {'heading':>8s} {'height':>8s} {'follow':>7s} {'crashes':>8s}   (128 drones x 10 s each)")
     for name, kw in SCENARIOS.items():
         for ctl in ("pid", "nn"):
             r = run(ctl, **kw)
             print(f"{name if ctl == 'pid' else '':38s} {ctl:4s} {r['tilt']:7.2f}deg {r['heading']:6.1f}deg "
-                  f"{r['height']:6.1f}cm {r['crashes']:8d}")
+                  f"{r['height']:6.1f}cm {100 * r['follow']:5.0f}% {r['crashes']:8d}")
 
 
 def export(path):

@@ -12,6 +12,7 @@
 #define DT_MAX      0.05f   // s: longest step used (after a stall)
 #define I_TAU       2.0f    // s, height integral (rl_pilot.I_TAU)
 #define TILT_I_TAU  1.0f    // s, tilt error integrals (rl_pilot.TILT_I_TAU)
+#define YAW_I_TAU   1.0f    // s, heading error integral (rl_pilot.YAW_I_TAU)
 #define PILOT_VZ    0.4f    // m/s at full up/down (PILOT_VZ_MPS)
 #define LIMIT_SINK  0.15f   // the floor rule's climb speed (LIMIT_SINK_MPS)
 #define BRAKE_LOOPS 400     // the PID's braking window after an up/down release, in loops
@@ -21,7 +22,7 @@ volatile uint16_t Nn_us  = 0;
 volatile uint8_t Nn_ok   = 0;
 
 static float A_prev[4] = {0, 0, 0, 0};
-static float Integ = 0, Ir = 0, Ip = 0, Yaw_hold = 0;
+static float Integ = 0, Ir = 0, Ip = 0, Iy = 0, Yaw_hold = 0;
 static bool Was_press = false, Braking = false;
 static uint16_t Brake_loops = 0;
 
@@ -62,7 +63,7 @@ void nn_pilot_update(void) {
     const bool airborne     = Mode == FLIGHT_MODE || Mode == AUTO_LANDING_MODE;
     if (!airborne) {
         for (int k = 0; k < 4; k++) A_prev[k] = Nn_out[k] = 0;
-        Integ = Ir = Ip = 0;
+        Integ = Ir = Ip = Iy = 0;
         Yaw_hold  = Yaw_angle;
         Was_press = Braking = false;
         div       = 0;
@@ -91,6 +92,7 @@ void nn_pilot_update(void) {
     float eh = Yaw_hold - Yaw_angle;
     while (eh > PI) eh -= 2 * PI;
     while (eh < -PI) eh += 2 * PI;
+    Iy = turn != 0.0f ? 0.0f : Iy + (clampf(eh, -0.2f, 0.2f) - Iy) * dt / YAW_I_TAU;
 
     // height: same target as the PID (Alt_ref follows while the button is held and while braking after it)
     const float z       = Mode == FLIGHT_MODE ? Stick_input[2] : 0.0f;
@@ -128,6 +130,7 @@ void nn_pilot_update(void) {
         (Voltage - 3.8f) / 0.3f,
         Ir / 0.05f,
         Ip / 0.05f,
+        Iy / 0.05f,
         A_prev[0],
         A_prev[1],
         A_prev[2],
