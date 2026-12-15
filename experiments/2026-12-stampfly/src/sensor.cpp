@@ -288,6 +288,10 @@ float sensor_read(void) {
         Pitch_rate = raw_gy_filter.update(Pitch_rate_raw - Pitch_rate_offset, Interval_time);
         Yaw_rate   = raw_gz_filter.update(Yaw_rate_raw - Yaw_rate_offset, Interval_time);
 
+        // The filter integrates the gyro with a fixed step (begin(400) = 2.5 ms), but the loop really runs at
+        // ~330-340 Hz: every turn read 16% short (black box: heading change = 0.81-0.86 x the gyro's turn,
+        // all v3/v4 flights). Give it the real step each time.
+        Drone_ahrs.begin(1.0f / constrain(Interval_time, 0.001f, 0.01f));
         Drone_ahrs.updateIMU((Pitch_rate) * (float)RAD_TO_DEG, (Roll_rate) * (float)RAD_TO_DEG,
                              -(Yaw_rate) * (float)RAD_TO_DEG, Accel_y, Accel_x, -Accel_z);
         Roll_angle  = Drone_ahrs.getPitch() * (float)DEG_TO_RAD - Trim_roll;

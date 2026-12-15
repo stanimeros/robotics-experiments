@@ -5,7 +5,7 @@ Physics (400 Hz, like the firmware loop):
     vertical accel           a = g * ((u / u_hover(V)) ** ex * cos(tilt) - 1) - drag * vz + air
     air: slowly wandering vertical push (random walk pulled back to 0, strength air_sd, time scale air_tau):
     room currents, prop wash off the floor and furniture. Strength fitted so the PID wobbles like the real drone
-    on the same logged flights (sim_on_log.py --fit).
+    on the same logged flights (fit 2026-12-15: real PID hold 7.1 cm, sim 7 cm).
 Measured from the black box: the drone hovers at the firmware's hover_duty(V) (duty x V = 2.40 at 3.9 V up to
 2.51 at 3.4 V, within 1% on every v3 flight), so u_hover(V) = hover_duty(V) * V, randomised +-6%.
 Not identifiable from the logs (closed-loop data): ex, tau, drag -- randomised over plausible ranges.
@@ -24,7 +24,7 @@ DT = 1 / 400
 BATTERY_VOLTAGE = 3.7     # firmware constant
 PILOT_VZ = 0.4            # m/s at full button (PILOT_VZ_MPS)
 HIT_EVERY = 6.0          # s, mean time between hits (kicks / brief thrust loss), randomised drones only
-AIR_SD, AIR_TAU = 0.25, 1.0  # m/s^2, s: wandering vertical air, fitted by sim_on_log.py --fit (real hold 7.1 cm)
+AIR_SD, AIR_TAU = 0.25, 1.0  # m/s^2, s: wandering vertical air, fitted to the real PID hold (7.1 cm)
 Z_MIN, Z_MAX = 0.35, 1.2  # the pilot does not press down below / up above (firmware: ALT_REF_CAP)
 
 

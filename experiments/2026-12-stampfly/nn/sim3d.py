@@ -1,0 +1,225 @@
+"""Full StampFly simulator (roll, pitch, yaw, height), vectorised over N drones, plus the firmware's whole PID chain.
+
+Physics, per control loop (~330 Hz, the drone's real rate), split into substeps:
+  motors     duty_i -> effective voltage, first-order lag tau + one loop of delay; per-motor strength k_i
+  thrust     f_i = k_i * (u_i / u_hover(V)) ** ex / 4   (hover: sum f_i = 1, in units of the weight)
+  height     a_z = g * (sum f_i * cos(roll) cos(pitch) - 1) - drag * vz + air + hits    (as sim.py)
+  rotation   p' = A_roll * d/ex * (f_FL + f_RL - f_FR - f_RR) - D * p + bias + noise + hits
+             q' = A_pitch * d/ex * (f_FR + f_FL - f_RR - f_RL) - D * q + bias + ...
+             r' = A_yaw * d/ex * (f_FR + f_RL - f_FL - f_RR) - D_r * r + ...       (d = hover duty)
+             A in rad/s^2 per unit of mixer duty difference: fitted on the black box fast tilt burst
+             (v4 flight 5: roll 415, pitch 350, motor lag ~30 ms). Yaw not yet measurable: a wide prior.
+  attitude   Euler ZYX kinematics from the body rates.
+Sensors: gyro (noise, 3 ms filter like the firmware), attitude estimate (true + small noise), height/climb speed
+(as sim.py), battery under load.
+
+FirmwarePID3D: sticks -> tilt target (STICK_TILT_SCALE 0.32, expo 0.5: 11.5 deg max) -> angle PID -> rate PID ->
+mixer (with the height PID from sim.py and heading hold) -> duty filter -> 0..0.95, exactly as flight_control.cpp.
+"""
+import numpy as np
+
+import sim
+from sim import G, hover_duty
+
+LOOP_HZ = 330.0                 # the drone's real loop rate (black box: 329-339 Hz)
+SUB = 3                         # physics substeps per loop
+A_ROLL, A_PITCH = 415.0, 350.0  # rad/s^2 per unit mixer duty difference (fitted)
+A_YAW = 40.0                    # prior: yaw has far less authority than roll/pitch
+ROT_NOISE = np.array([8.0, 8.0, 2.0])  # rad/s^2 turbulence on p, q, r (sim3d_check.py --fit)
+STICK_TILT_SCALE, STICK_EXPO = 0.32, 0.5
+STICK_PITCH_SIGN = -1.0  # rc.hpp
+YAW_TURN_RATE, YAW_HOLD_KP, YAW_HOLD_MAX = np.radians(90), 2.0, np.radians(60)
+MAX_TILT_REF = np.radians(30)
+sim.DT = 1 / LOOP_HZ  # sim.Sim's pilot timers and sim.FirmwarePID run once per (real-rate) loop here
+TILT_CRASH = np.radians(60)     # mission.cpp kills the motors past this
+
+
+def stick_tilt_ref(x):
+    """App stick (-1..1) -> tilt target (rad), as rc.cpp + flight_control.cpp (angle mode)."""
+    s = STICK_TILT_SCALE * ((1 - STICK_EXPO) * x + STICK_EXPO * x ** 3)
+    return np.clip(0.5 * np.pi * 0.4 * s, -MAX_TILT_REF, MAX_TILT_REF)
+
+
+class Sim3D(sim.Sim):
+    """Adds roll/pitch/yaw and four motors to sim.Sim (whose height, battery, air, hits and sensors it reuses)."""
+
+    def __init__(self, n, seed=0, randomize=True, harsh=False, hits=None, loop_hz=LOOP_HZ):
+        self.loop_hz = loop_hz
+        super().__init__(n, seed, randomize, harsh, hits)
+
+    def reset(self, m):
+        if not hasattr(self, "roll"):
+            n = self.n
+            for k in ("roll pitch yaw p q r p_m q_m r_m roll_m pitch_m yaw_m A_r A_p A_y D_rp D_y "
+                      "bias_p bias_q bias_r stick_x stick_y stick_r xy_left rot_tau").split():
+                setattr(self, k, np.zeros(n))
+            self.k_mot = np.ones((n, 4))
+            self.u4 = np.zeros((n, 4))
+            self.duty_prev = np.zeros((n, 4))
+            self.rot_noise = np.zeros((n, 3))
+        super().reset(m)
+        k = m.sum()
+        for a in ("roll pitch yaw p q r p_m q_m r_m roll_m pitch_m yaw_m stick_x stick_y stick_r".split()):
+            getattr(self, a)[m] = 0
+        self.yaw[m] = self.yaw_m[m] = self.rng.uniform(-np.pi, np.pi, k)
+        self.A_r[m] = A_ROLL * self._u(0.7, 1.3, m, 1)
+        self.A_p[m] = A_PITCH * self._u(0.7, 1.3, m, 1)
+        self.A_y[m] = A_YAW * self._u(0.5, 2.0, m, 1)
+        self.D_rp[m] = self._u(0.0, 8.0, m, 3.0)
+        self.D_y[m] = self._u(0.5, 6.0, m, 2.0)
+        # off-centre weight / bent arms: small constant tilt push; motor-to-motor strength (FR+RL vs FL+RR seen)
+        self.bias_p[m] = self._u(-3, 3, m, 0)
+        self.bias_q[m] = self._u(-3, 3, m, 0)
+        self.bias_r[m] = self._u(-1, 1, m, 0)
+        self.k_mot[m] = self.rng.uniform(0.94, 1.06, (k, 4)) if self.randomize else 1.0
+        self.rot_tau[m] = self._u(0.015, 0.04, m, 0.025)  # motor lag for the differences (fitted ~20 ms + delay)
+        d0 = hover_duty(self.v_oc[m])
+        self.u4[m] = (d0 * self.v_oc[m])[:, None]
+        self.duty_prev[m] = d0[:, None]
+        self.rot_noise[m] = 0
+        self.xy_left[m] = self.rng.uniform(0.5, 2.0, k)
+
+    def pilot(self):
+        """Up/down as sim.Sim, plus roll/pitch sticks and the turn button: held for a while, then released."""
+        super().pilot()
+        self.tilt[:] = np.arccos(np.cos(self.roll) * np.cos(self.pitch))  # real tilt now (sim.Sim used a random one)
+        self.xy_left -= 1 / self.loop_hz
+        new = self.xy_left <= 0
+        if new.any():
+            k = new.sum()
+            r = self.rng.random(k)
+            mag = lambda: self.rng.choice([-1, 1], k) * self.rng.uniform(0.2, 1.0, k)
+            self.stick_x[new] = np.where(r < 0.3, mag(), 0.0)
+            self.stick_y[new] = np.where((r > 0.2) & (r < 0.55), mag(), 0.0)
+            self.stick_r[new] = np.where(r > 0.85, self.rng.choice([-1.0, 1.0], k), 0.0)
+            self.xy_left[new] = self.rng.uniform(0.3, 2.0, k)
+
+    def step4(self, duty4):
+        """One control loop with the four commanded motor duties (n x 4, order FR, FL, RR, RL)."""
+        h = 1 / self.loop_hz / SUB
+        v = self.vbat(duty4.mean(1))
+        tgt = self.duty_prev * v[:, None]  # one loop of delay
+        self.duty_prev = duty4.copy()
+        crashed = np.zeros(self.n, bool)
+        for _ in range(SUB):
+            self.u4 += (tgt - self.u4) * h / self.rot_tau[:, None]
+            u_h = (hover_duty(v) * v * self.u_h)[:, None]
+            f = self.k_mot * np.maximum(self.u4 / u_h, 0) ** self.ex[:, None] / 4
+            fr, fl, rr, rl = f.T
+            d = hover_duty(v)
+            scale = d / self.ex
+            self.rot_noise += (self.rng.normal(0, 1, (self.n, 3)) * ROT_NOISE * getattr(self, 'rot_noise_scale', 1.0)
+                               - self.rot_noise) * h / 0.05
+            pd = self.A_r * scale * (fl + rl - fr - rr) * 4 - self.D_rp * self.p + self.bias_p + self.rot_noise[:, 0]
+            qd = self.A_p * scale * (fr + fl - rr - rl) * 4 - self.D_rp * self.q + self.bias_q + self.rot_noise[:, 1]
+            rd = self.A_y * scale * (fr + rl - fl - rr) * 4 - self.D_y * self.r + self.bias_r + self.rot_noise[:, 2]
+            if self.hits:
+                kick = (self.hit_left > 0)[:, None] * self.hit_acc[:, None] * np.array([6.0, 6.0, 1.0])
+                pd, qd, rd = pd + kick[:, 0], qd + kick[:, 1], rd + kick[:, 2]
+            self.p += pd * h
+            self.q += qd * h
+            self.r += rd * h
+            # Euler ZYX kinematics
+            cr, sr, cp, tp = np.cos(self.roll), np.sin(self.roll), np.cos(self.pitch), np.tan(self.pitch)
+            self.roll += (self.p + (self.q * sr + self.r * cr) * tp) * h
+            self.pitch += (self.q * cr - self.r * sr) * h
+            self.yaw += (self.q * sr + self.r * cr) / np.maximum(cp, 0.2) * h
+            # height: reuse sim.Sim's physics with the summed thrust (its own motor lag set to follow instantly)
+            thrust = f.sum(1)
+            self.ue = thrust ** (1 / self.ex) * hover_duty(v) * v * self.u_h  # so sim.Sim sees this thrust
+            crashed |= self._z_step(h, v)
+        # sensors
+        k = self.noise_k
+        a = 1 / self.loop_hz / 0.003
+        self.p_m += (self.p + self.rng.normal(0, np.radians(0.5), self.n) * k - self.p_m) * min(a, 1)
+        self.q_m += (self.q + self.rng.normal(0, np.radians(0.5), self.n) * k - self.q_m) * min(a, 1)
+        self.r_m += (self.r + self.rng.normal(0, np.radians(0.5), self.n) * k - self.r_m) * min(a, 1)
+        self.roll_m = self.roll + self.rng.normal(0, np.radians(0.2), self.n) * k
+        self.pitch_m = self.pitch + self.rng.normal(0, np.radians(0.2), self.n) * k
+        self.yaw_m = self.yaw
+        self.vmeas = v + self.rng.normal(0, 0.01, self.n)
+        crashed |= np.arccos(np.clip(np.cos(self.roll) * np.cos(self.pitch), -1, 1)) > TILT_CRASH
+        return crashed
+
+    def _z_step(self, h, v):
+        """sim.Sim.step's height part for one substep of length h, with the thrust already in self.ue."""
+        u_h = hover_duty(v) * v * self.u_h
+        a = G * (np.maximum(self.ue / u_h, 0) ** self.ex * np.cos(self.roll) * np.cos(self.pitch) - 1) - self.drag * self.vz
+        self.air += (-self.air * h + self.air_sd * np.sqrt(2 * self.air_tau * h) * self.rng.normal(0, 1, self.n)) / self.air_tau
+        a += self.air + self.rng.normal(0, 0.5, self.n)
+        if self.hits:
+            self.hit_next -= h
+            new = self.hit_next <= 0
+            if new.any():
+                k = new.sum()
+                kick = self.rng.random(k) < 0.6
+                self.hit_acc[new] = np.where(kick, self.rng.choice([-1, 1], k) * self.rng.uniform(3, 12, k),
+                                             -self.rng.uniform(2, 5, k))
+                self.hit_left[new] = np.where(kick, 0.05, 0.15)
+                self.hit_next[new] = self.rng.exponential(sim.HIT_EVERY, k)
+            a += np.where(self.hit_left > 0, self.hit_acc, 0.0)
+            self.hit_left -= h
+        self.vz += a * h
+        self.z += self.vz * h
+        self.t += h
+        kk = self.noise_k
+        self.zn += (self.rng.normal(0, 0.01, self.n) * kk - self.zn) * h / 0.05
+        self.steps = getattr(self, "steps", 0) + 1
+        fresh = self.steps % np.maximum((self.tof_per * self.loop_hz * SUB / 400).astype(int), 1) == 0
+        self.z_est = np.where(fresh, self.z + self.zn, self.z_est)
+        self.vz_est += (self.vz - self.vz_est) * h / self.vz_tau
+        self.vz_est_n = self.vz_est + self.rng.normal(0, 0.03, self.n) * kk
+        self.v_oc -= 0.0006 * h
+        return (self.z < 0.03) | (self.z > 2.5)
+
+
+def mix(thrust_duty, roll, pitch, yaw, vk):
+    """flight_control.cpp's mixer: duty for FR, FL, RR, RL from thrust duty and the three rate commands."""
+    k = vk * 0.25 / sim.BATTERY_VOLTAGE
+    return np.stack([thrust_duty + k * (-roll + pitch + yaw),
+                     thrust_duty + k * (roll + pitch - yaw),
+                     thrust_duty + k * (-roll - pitch - yaw),
+                     thrust_duty + k * (roll - pitch + yaw)], 1)
+
+
+class FirmwarePID3D:
+    """The firmware's full control chain, vectorised: height (sim.FirmwarePID), angle -> rate PIDs, heading hold,
+    mixer, duty filter, 0..0.95."""
+
+    def __init__(self, n, loop_hz=LOOP_HZ):
+        self.n, self.dt = n, 1 / loop_hz
+        self.height = sim.FirmwarePID(n)
+        self.phi = sim.PID(n, 5.0, 4.0, 0.04, 0.125)
+        self.theta = sim.PID(n, 5.0, 4.0, 0.04, 0.125)
+        self.pp = sim.PID(n, 0.65, 0.7, 0.01, 0.125)
+        self.qp = sim.PID(n, 0.95, 0.7, 0.025, 0.125)
+        self.rp = sim.PID(n, 3.0, 0.8, 0.01, 0.125)
+        self.yaw_hold = np.zeros(n)
+        self.duty = np.zeros((n, 4))
+
+    def reset(self, m, s):
+        for c in (self.phi, self.theta, self.pp, self.qp, self.rp):
+            c.reset(m)
+        self.height.reset(m, s)
+        self.yaw_hold[m] = s.yaw_m[m]
+        self.duty[m] = hover_duty(s.v_oc[m])[:, None]
+
+    def __call__(self, s):
+        dt = self.dt
+        thrust_duty = self.height(s)  # sim.FirmwarePID: height + climb-speed PIDs, Thrust_filtered, clamp
+        v = getattr(s, "vmeas", s.v_oc)
+        vk = np.clip(sim.BATTERY_VOLTAGE / self.height.vk, 0.85, 1.2)
+        roll_ref = stick_tilt_ref(s.stick_x)
+        pitch_ref = stick_tilt_ref(STICK_PITCH_SIGN * s.stick_y)  # forward stick = nose down
+        p_ref = self.phi.update(roll_ref - s.roll_m, dt)
+        q_ref = self.theta.update(pitch_ref - s.pitch_m, dt)
+        turning = s.stick_r != 0
+        self.yaw_hold = np.where(turning, s.yaw_m, self.yaw_hold)
+        yerr = (self.yaw_hold - s.yaw_m + np.pi) % (2 * np.pi) - np.pi
+        r_ref = np.where(turning, YAW_TURN_RATE * s.stick_r, np.clip(YAW_HOLD_KP * yerr, -YAW_HOLD_MAX, YAW_HOLD_MAX))
+        R = self.pp.update(p_ref - s.p_m, dt)
+        P = self.qp.update(q_ref - s.q_m, dt)
+        Y = self.rp.update(r_ref - s.r_m, dt)
+        target = mix(thrust_duty, R, P, Y, vk)
+        self.duty = self.duty * 0.003 / (0.003 + dt) + target * dt / (0.003 + dt)
+        return np.clip(self.duty, 0.0, 0.95)

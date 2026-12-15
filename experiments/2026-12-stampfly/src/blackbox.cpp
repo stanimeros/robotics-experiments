@@ -22,7 +22,6 @@
 #include "rc.hpp"
 #include "sensor.hpp"
 #include "baro.hpp"
-#include "nn_height.hpp"
 
 #define SAMPLE_DIVIDER 16     // 400 Hz / 16 = 25 Hz: about 60 s fits in RAM (longer flights keep the last 60 s)
 #define SAMPLE_HZ      (400 / SAMPLE_DIVIDER)
@@ -53,8 +52,8 @@ struct __attribute__((packed)) Sample {
     uint16_t baro;                  // pressure: (Pa - 80000) * 2, 0 = no barometer
     int16_t baro_c;                 // barometer temperature, deg C * 100
     uint16_t below_mm, front_mm;    // raw ToF readings, mm (0 = no reading)
-    int8_t nn_a;                    // height network output * 100 (shadow mode: what it would command)
-    uint8_t nn_ok;                  // 1 = network self-test passed
+    int8_t nn_a;                    // reserved for the network in shadow mode (0 until it exists)
+    uint8_t nn_ok;                  // its self-test
     uint16_t nn_us;                 // its forward pass time, microseconds
 };
 static_assert(sizeof(Sample) == 52, "sample must stay 52 bytes");
@@ -66,7 +65,8 @@ struct __attribute__((packed)) Header {
     char fw[16];
     uint16_t fast_size, fast_rate;  // fast tilt burst: sample size, Hz (0 in records without one)
     uint32_t fast_n, fast_t0_ms;    // samples, millis() of the first one
-    uint8_t reserved[8];
+    uint32_t fast_t1_ms;            // millis() of the last one (the loop is slower than nominal: use t0..t1)
+    uint8_t reserved[4];
 };
 static_assert(sizeof(Header) == 64, "header must stay 64 bytes");
 
@@ -93,6 +93,8 @@ static Fast *Fast_buf = nullptr;
 static volatile uint32_t Fast_head = 0;               // samples written since the flight started
 static volatile uint32_t Fast_end  = UINT32_MAX;      // burst complete when Fast_head reaches this
 static volatile uint32_t Fast_t0   = 0;               // millis() of the burst's first sample
+static volatile uint32_t Fast_t1   = 0;               // and of its last
+static volatile uint32_t Fast_trig_ms = 0;            // millis() at the stick move
 static volatile bool Fast_armed    = false;
 
 static char Events[EVENT_BYTES];
@@ -137,10 +139,15 @@ static void fast_sample(void) {
     Fast_head = Fast_head + 1;
     if (Fast_armed && Mode == FLIGHT_MODE && ticks > 3 * FAST_HZ && Fast_head >= FAST_PRE &&
         (fabsf(Stick_input[0]) >= 0.3f || fabsf(Stick_input[1]) >= 0.3f || fabsf(Stick[RUDDER]) >= 0.3f)) {
-        Fast_armed = false;
-        Fast_end   = Fast_head + (FAST_N - FAST_PRE);
+        Fast_armed   = false;
+        Fast_end     = Fast_head + (FAST_N - FAST_PRE);
+        Fast_trig_ms = millis();
     }
-    if (Fast_head == Fast_end) Fast_t0 = millis() - (FAST_N - 1) * 1000 / FAST_HZ;
+    if (Fast_head == Fast_end) {
+        // Real spacing from the part after the stick move; the 0.3 s before it was recorded at the same rate
+        Fast_t1 = millis();
+        Fast_t0 = Fast_trig_ms - (uint32_t)((float)(Fast_t1 - Fast_trig_ms) * FAST_PRE / (FAST_N - FAST_PRE - 1));
+    }
 }
 
 void blackbox_sample(void) {
@@ -179,9 +186,7 @@ void blackbox_sample(void) {
     s.baro_c   = clamp16(Baro_c * 100.0f);
     s.below_mm = (uint16_t)constrain((int)RawRange, 0, 65535);
     s.front_mm = (uint16_t)constrain((int)RawRangeFront, 0, 65535);
-    s.nn_a     = (int8_t)constrain(Nn_action * 100.0f, -100.0f, 100.0f);
-    s.nn_ok    = Nn_ok;
-    s.nn_us    = Nn_us;
+    s.nn_a = s.nn_ok = s.nn_us = 0;  // reserved for the full network's shadow output (not built yet)
     Head = Head + 1;
 }
 
@@ -256,6 +261,7 @@ static void save_flight(uint32_t start, uint32_t end, uint32_t ev_start, uint32_
         h.fast_rate  = FAST_HZ;
         h.fast_n     = FAST_N;
         h.fast_t0_ms = Fast_t0;
+        h.fast_t1_ms = Fast_t1;
     }
 
     uint32_t len = round_up(record_bytes(h));

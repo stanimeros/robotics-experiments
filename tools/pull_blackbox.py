@@ -34,7 +34,7 @@ SAMPLE_V1 = struct.Struct("<IBBhhhhhhhhHBBBBbbbB")
 SAMPLE_V2 = struct.Struct("<IBBhhhhhhhhHBBBBbbbBBb")  # v2: + below_cm, stick_r
 SAMPLE_V3 = struct.Struct("<IBBhhhhhhhhHBBBBbbbBBbhhhHhHH")  # v3: + ax ay az, baro, baro_c, below_mm, front_mm
 SAMPLE = struct.Struct("<IBBhhhhhhhhHBBBBbbbBBbhhhHhHHbBH")  # v4: + height network (shadow): nn_a, nn_ok, nn_us
-FAST_HDR = struct.Struct("<HHII")  # in the header's spare bytes: fast burst sample size, Hz, count, t0 ms
+FAST_HDR = struct.Struct("<HHIII")  # header spare bytes: fast burst sample size, nominal Hz, count, t0 ms, t1 ms (0 before fw 0.4.4)
 FAST = struct.Struct("<hhhhhBBBBbbbB")  # p q r (deg/s*10), roll pitch (deg*100), 4 motors, sticks x y r (*100), mode
 FAST_COLUMNS = ["t", "mode", "p", "q", "r", "roll", "pitch", "m_fr", "m_fl", "m_rr", "m_rl", "stick_x", "stick_y", "stick_r"]
 MAGIC = 0x42424653
@@ -46,7 +46,11 @@ COLUMNS = ["t", "mode", "link", "undervolt", "roll", "pitch", "yaw", "p", "q", "
 
 def decode(raw: bytes, stem: pathlib.Path) -> str:
     magic, version, sample_size, rate, flags, seq, n, ev_len, t0, fw, spare = HEADER.unpack_from(raw)
-    fast_size, fast_rate, fast_n, fast_t0 = FAST_HDR.unpack_from(spare)
+    fast_size, fast_rate, fast_n, fast_t0, fast_t1 = FAST_HDR.unpack_from(spare)
+    # Real sample spacing: t0..t1 when recorded; before 0.4.4 only t0, at the measured ~165 Hz (loop ~330 Hz, not 400)
+    fast_dt = (fast_t1 - fast_t0) / 1000 / (fast_n - 1) if fast_t1 > fast_t0 and fast_n > 1 else 1 / (fast_rate * 0.82)
+    if not fast_t1 and fast_n:
+        fast_t0 = fast_t0 + (fast_n - 1) * (1000 / fast_rate - 1000 * fast_dt)  # t0 was computed at the nominal rate
     fmt = {SAMPLE_V1.size: SAMPLE_V1, SAMPLE_V2.size: SAMPLE_V2, SAMPLE_V3.size: SAMPLE_V3, SAMPLE.size: SAMPLE}.get(sample_size)
     if magic != MAGIC or fmt is None:
         raise ValueError(f"{stem}: not a black box record (version {version})")
@@ -85,9 +89,9 @@ def decode(raw: bytes, stem: pathlib.Path) -> str:
             w.writerow(FAST_COLUMNS)
             for i in range(fast_n):
                 p_, q_, r_, roll, pitch, fr, fl_, rr, rl, sx, sy, sr, mode = FAST.unpack_from(raw, base + i * FAST.size)
-                w.writerow([f"{(fast_t0 - t0) / 1000 + i / fast_rate:.4f}", MODES.get(mode, mode), p_ / 10, q_ / 10,
+                w.writerow([f"{(fast_t0 - t0) / 1000 + i * fast_dt:.4f}", MODES.get(mode, mode), p_ / 10, q_ / 10,
                             r_ / 10, roll / 100, pitch / 100, fr, fl_, rr, rl, sx / 100, sy / 100, sr / 100])
-        fast = f", fast tilt burst {fast_n / fast_rate:.1f} s at {fast_rate} Hz"
+        fast = f", fast tilt burst {fast_n * fast_dt:.1f} s at {1 / fast_dt:.0f} Hz"
     cut = " (start cut: longer than the RAM ring)" if flags & 1 else ""
     return f"flight {seq}: {n / rate:.0f} s at {rate} Hz, fw {fw.rstrip(b'\0').decode()}{cut}{fast}"
 

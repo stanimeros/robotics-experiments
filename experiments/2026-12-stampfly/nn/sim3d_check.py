@@ -1,0 +1,94 @@
+"""Does the 3D simulator behave like the real drone? Fly the logged sticks through the simulated firmware PID and compare.
+
+For each flight with today's gains: how much it tilts and rotates (sd of roll, pitch, p, q, r), and how the tilt
+follows the stick (gain and delay of roll/pitch vs the stick's tilt target). Same numbers from the black box.
+
+    .venv/bin/python sim3d_check.py            # compare
+    .venv/bin/python sim3d_check.py --fit      # also search the rotation turbulence strength that matches best
+"""
+import sys
+
+import numpy as np
+
+import flightlog as fl
+import sim3d as S
+
+FLIGHTS = ["v3/flight-0010", "v3/flight-0011", "v3/flight-0012", "v3/flight-0013",
+           "v4/flight-0001", "v4/flight-0003", "v4/flight-0004", "v4/flight-0005"]
+
+
+def load(name):
+    seg = max(fl.segments(fl.load(fl.LOG_DIR / f"{name}.csv")), key=len)
+    return seg[seg.t > seg.t.iloc[0] + 3].reset_index(drop=True)
+
+
+def follow(t, angle_deg, stick):
+    """Gain and delay with which the tilt follows the stick's tilt target (best lag 0-0.5 s)."""
+    ref = np.degrees(S.stick_tilt_ref(stick))
+    if np.std(ref) < 0.5:
+        return np.nan, np.nan
+    dt = np.median(np.diff(t))
+    best = (-1, 0, 0)
+    for lag in range(0, int(0.5 / dt) + 1):
+        a, r = angle_deg[lag:], ref[: len(ref) - lag]
+        c = np.corrcoef(a, r)[0, 1]
+        if c > best[0]:
+            best = (c, lag * dt, np.polyfit(r, a, 1)[0])
+    return best[2], best[1]
+
+
+def stats(t, roll, pitch, p, q, r, sx, sy):
+    gx, lx = follow(t, roll, sx)
+    gy, ly = follow(t, pitch, -sy)  # STICK_PITCH_SIGN = -1: forward stick = nose down
+    return dict(roll_sd=np.std(roll), pitch_sd=np.std(pitch), p_sd=np.std(p), q_sd=np.std(q), r_sd=np.std(r),
+                gain=np.nanmean([gx, gy]), delay=np.nanmean([lx, ly]))
+
+
+def fly(seg, n=8, rot_noise=None, seed=1):
+    t = seg.t.to_numpy() - seg.t.iloc[0]
+    loops = int(t[-1] * S.LOOP_HZ)
+    idx = np.searchsorted(t, np.arange(loops) / S.LOOP_HZ, side="right") - 1
+    s = S.Sim3D(n, seed, randomize=False)
+    if rot_noise is not None:
+        s.rot_noise_scale = rot_noise
+    s.z[:] = s.z_est[:] = seg.alt.iloc[0]
+    s.stick_left[:] = s.xy_left[:] = 1e9
+    c = S.FirmwarePID3D(n)
+    cols = {k: seg[k].to_numpy()[idx] for k in ("stick_x", "stick_y", "stick_z", "stick_r", "vbat")}
+    out = []
+
+    def pilot(i):
+        s.stick[:], s.stick_x[:], s.stick_y[:] = cols["stick_z"][i], cols["stick_x"][i], cols["stick_y"][i]
+        s.stick_r[:] = np.sign(cols["stick_r"][i]) * (abs(cols["stick_r"][i]) >= 0.2)
+        s.vz_cmd = np.where(np.abs(s.stick) >= 0.2, 0.4 * s.stick, 0.0)
+        s.v_oc[:] = cols["vbat"][i] + 0.08
+
+    pilot(0)
+    c.reset(np.ones(n, bool), s)
+    for i in range(loops):
+        pilot(i)
+        s.step4(c(s))
+        if i % 13 == 0:  # ~25 Hz like the black box
+            out.append(np.degrees(np.stack([s.roll, s.pitch, s.p, s.q, s.r], 1)))
+    out = np.array(out)  # T x n x 5
+    ts = np.arange(len(out)) * 13 / S.LOOP_HZ
+    sx, sy = np.interp(ts, t, seg.stick_x), np.interp(ts, t, seg.stick_y)
+    res = [stats(ts, *out[:, j].T, sx, sy) for j in range(n)]
+    return {k: np.nanmean([r[k] for r in res]) for k in res[0]}
+
+
+def main(fit=False):
+    real = {f: stats(load(f).t.to_numpy(), *[load(f)[k].to_numpy() for k in ("roll", "pitch", "p", "q", "r",
+                                                                                   "stick_x", "stick_y")]) for f in FLIGHTS}
+    keys = list(next(iter(real.values())))
+    mean = lambda d: {k: np.nanmean([v[k] for v in d.values()]) for k in keys}
+    fmt = lambda d: "  ".join(f"{k} {d[k]:6.2f}" for k in keys)
+    print("real drone :", fmt(mean(real)))
+    scales = (0.5, 1.0, 2.0, 3.0, 4.0) if fit else (None,)
+    for sc in scales:
+        simd = {f: fly(load(f), rot_noise=sc) for f in FLIGHTS}
+        print(f"sim{'' if sc is None else f' x{sc}':8s}:", fmt(mean(simd)))
+
+
+if __name__ == "__main__":
+    main("--fit" in sys.argv)

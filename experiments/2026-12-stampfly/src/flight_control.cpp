@@ -48,7 +48,6 @@
 #include "mission.hpp"
 #include "ota.hpp"
 #include "blackbox.hpp"
-#include "nn_height.hpp"
 
 // モータPWM出力Pinのアサイン
 // Motor PWM Pin
@@ -291,9 +290,6 @@ void init_copter(void) {
     // Flight recorder, after BLE and WiFi have taken their memory
     blackbox_init();
 
-    // Height network, shadow mode (only recorded, never flies the drone)
-    nn_height_init();
-
     // 割り込み設定
     // Initialize intrupt
     timer = timerBegin(0, 80, true);
@@ -331,7 +327,6 @@ void loop_400Hz(void) {
 
     // Mission requests (BLE) and failsafes
     mission_update();
-    nn_height_update();
     blackbox_sample();
 
     // LED Drive

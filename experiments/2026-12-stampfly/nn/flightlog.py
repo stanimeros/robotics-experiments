@@ -16,7 +16,7 @@ GAP_S = 0.08  # longer than this between samples starts a new segment
 
 
 def flight_files(pattern="v[34]/flight-*.csv"):
-    return [f for f in sorted(glob.glob(str(LOG_DIR / pattern))) if not f.endswith("-events.csv")]
+    return [f for f in sorted(glob.glob(str(LOG_DIR / pattern))) if not f.endswith(("-events.csv", "-fast.csv"))]
 
 
 def load(path):

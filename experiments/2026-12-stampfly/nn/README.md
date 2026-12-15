@@ -1,33 +1,25 @@
 # StampFly neural networks
 
-Two small networks trained on the Mac from the black box logs (`tools/pull_blackbox.py`).
+Tools trained on the Mac from the black box logs (`tools/pull_blackbox.py` -> `logs/blackbox/vN/`).
+Goal: one network that replaces the whole PID chain (sticks -> 4 motors), first in shadow mode on the drone.
 
 Setup once: `uv venv .venv --python 3.12 && uv pip install --python .venv/bin/python numpy pandas torch gymnasium stable-baselines3 matplotlib`
 
-## Height controller (RL): pilot -> network -> motors
+## Simulator
 
-`sim.py` is a 400 Hz vertical-flight model of the drone with the firmware's height PID ported 1:1. The hover point comes
-from the logs: the drone hovers at the firmware's `hover_duty(V)` within 1% on every v3 flight. The motor curve,
-lag and drag can't be measured from the logs (the PID's corrections hide cause and effect), so they and the sensor
-quality are randomised in every episode. The simulated PID holds height like the real one does with today's gains:
-4–6 cm RMS (real flights 11 and 13: 4.3 and 5.9 cm).
+- `sim.py`: height, battery, wandering air (fitted: the simulated PID holds height like the real one, ~7 cm), hits,
+  sensors, and the firmware's height PID.
+- `sim3d.py`: adds roll, pitch, yaw and four motors, runs at the drone's real ~330 Hz loop rate, plus the firmware's
+  whole PID chain (sticks -> tilt -> rotation speed -> mixer, heading hold, height). Rotation strength and motor lag
+  were fitted on the black box fast tilt burst.
+- `sim3d_check.py`: flies the logged sticks through the simulated PID and compares tilt, rotation and stick
+  following with the real flights.
 
-```
-.venv/bin/python rl_height.py train     # PPO, ~10 min on an M4 -> out/height_policy.zip
-.venv/bin/python rl_height.py compare   # network vs PID on the same 200 simulated flights
-.venv/bin/python rl_height.py replay    # network on real logged flights vs what the PID did
-.venv/bin/python rl_height.py export    # -> ../src/nn_height_weights.h
-```
+## Anomaly detector
 
-The network's output is limited to the same ±15% hover-thrust window the firmware clamps the PID to. On the drone it
-runs in **shadow mode** (`src/nn_height.cpp`): computed at 100 Hz, recorded in the black box (v4: `nn_a`, `nn_ok`,
-`nn_us`), never sent to the motors.
-
-## Anomaly detector: "is the drone doing what a normal flight would do next?"
-
-`anomaly.py` predicts the next sample from the last 0.2 s. A large error, relative to normal, is an alarm, labelled
+`anomaly.py` predicts the next sample from the last 0.2 s; a large error relative to normal is an alarm, labelled
 attitude / height / accel / tof. Evaluated leave-one-flight-out, with plots in `out/`.
 
 ```
-.venv/bin/python anomaly.py            # score every v3 flight with a model that never saw it
+.venv/bin/python anomaly.py            # score every v3/v4 flight with a model that never saw it
 ```
