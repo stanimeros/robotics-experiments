@@ -18,6 +18,7 @@
 #include "rc.hpp"
 #include "sensor.hpp"
 #include "baro.hpp"
+#include "nn_height.hpp"
 
 #define SAMPLE_DIVIDER 16     // 400 Hz / 16 = 25 Hz: about 60 s fits in RAM (longer flights keep the last 60 s)
 #define SAMPLE_HZ      (400 / SAMPLE_DIVIDER)
@@ -28,7 +29,7 @@
 #define HEAP_RESERVE   (80 * 1024)  // left for WiFi and BLE
 #define SECTOR         4096
 #define BB_MAGIC       0x42424653u  // "SFBB"
-#define BB_VERSION     3  // 2: + below_cm, sr (34 bytes). 3: + accel, barometer, raw ToF mm (48 bytes)
+#define BB_VERSION     4  // 2: + below_cm, sr (34 bytes). 3: + accel, barometer, raw ToF mm (48). 4: + height NN (52)
 
 // Keep in sync with tools/pull_blackbox.py
 struct __attribute__((packed)) Sample {
@@ -48,8 +49,11 @@ struct __attribute__((packed)) Sample {
     uint16_t baro;                  // pressure: (Pa - 80000) * 2, 0 = no barometer
     int16_t baro_c;                 // barometer temperature, deg C * 100
     uint16_t below_mm, front_mm;    // raw ToF readings, mm (0 = no reading)
+    int8_t nn_a;                    // height network output * 100 (shadow mode: what it would command)
+    uint8_t nn_ok;                  // 1 = network self-test passed
+    uint16_t nn_us;                 // its forward pass time, microseconds
 };
-static_assert(sizeof(Sample) == 48, "sample must stay 48 bytes");
+static_assert(sizeof(Sample) == 52, "sample must stay 52 bytes");
 
 struct __attribute__((packed)) Header {
     uint32_t magic;
@@ -118,6 +122,9 @@ void blackbox_sample(void) {
     s.baro_c   = clamp16(Baro_c * 100.0f);
     s.below_mm = (uint16_t)constrain((int)RawRange, 0, 65535);
     s.front_mm = (uint16_t)constrain((int)RawRangeFront, 0, 65535);
+    s.nn_a     = (int8_t)constrain(Nn_action * 100.0f, -100.0f, 100.0f);
+    s.nn_ok    = Nn_ok;
+    s.nn_us    = Nn_us;
     Head = Head + 1;
 }
 

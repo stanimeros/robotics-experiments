@@ -13,6 +13,8 @@ so files are named by format: flight-NNNN (v1), v2-flight-NNNN, v3-flight-NNNN. 
 Per flight: .bin (raw), .csv (25 Hz samples), -events.txt (log lines).
 v3 adds every sensor: accelerometer (g), barometer (Pa, deg C, and baro_alt_m: height change from the
 first sample, from pressure alone), raw bottom/front ToF in mm.
+v4 adds the height network running in shadow mode: nn_a (-1..1, what it would command: duty = hover x (1 + 0.15 nn_a)),
+nn_ok (its boot self-test), nn_us (forward pass time).
 Format: experiments/2026-12-stampfly/src/blackbox.cpp.
 """
 import argparse
@@ -27,17 +29,18 @@ OUT_DIR = pathlib.Path(__file__).resolve().parent.parent / "logs" / "blackbox"
 HEADER = struct.Struct("<IHHHHIIII16s20s")
 SAMPLE_V1 = struct.Struct("<IBBhhhhhhhhHBBBBbbbB")
 SAMPLE_V2 = struct.Struct("<IBBhhhhhhhhHBBBBbbbBBb")  # v2: + below_cm, stick_r
-SAMPLE = struct.Struct("<IBBhhhhhhhhHBBBBbbbBBbhhhHhHH")  # v3: + ax ay az, baro, baro_c, below_mm, front_mm
+SAMPLE_V3 = struct.Struct("<IBBhhhhhhhhHBBBBbbbBBbhhhHhHH")  # v3: + ax ay az, baro, baro_c, below_mm, front_mm
+SAMPLE = struct.Struct("<IBBhhhhhhhhHBBBBbbbBBbhhhHhHHbBH")  # v4: + height network (shadow): nn_a, nn_ok, nn_us
 MAGIC = 0x42424653
 MODES = {0: "INIT", 1: "CAL", 2: "FLY", 3: "PARK", 4: "LOG", 5: "LAND", 6: "FLIP"}
 COLUMNS = ["t", "mode", "link", "undervolt", "roll", "pitch", "yaw", "p", "q", "r", "alt", "alt_ref", "vbat",
            "m_fr", "m_fl", "m_rr", "m_rl", "stick_x", "stick_y", "stick_z", "front_cm", "below_cm", "stick_r",
-           "ax", "ay", "az", "baro_pa", "baro_c", "baro_alt_m", "below_mm", "front_mm"]
+           "ax", "ay", "az", "baro_pa", "baro_c", "baro_alt_m", "below_mm", "front_mm", "nn_a", "nn_ok", "nn_us"]
 
 
 def decode(raw: bytes, stem: pathlib.Path) -> str:
     magic, version, sample_size, rate, flags, seq, n, ev_len, t0, fw, _ = HEADER.unpack_from(raw)
-    fmt = {SAMPLE_V1.size: SAMPLE_V1, SAMPLE_V2.size: SAMPLE_V2, SAMPLE.size: SAMPLE}.get(sample_size)
+    fmt = {SAMPLE_V1.size: SAMPLE_V1, SAMPLE_V2.size: SAMPLE_V2, SAMPLE_V3.size: SAMPLE_V3, SAMPLE.size: SAMPLE}.get(sample_size)
     if magic != MAGIC or fmt is None:
         raise ValueError(f"{stem}: not a black box record (version {version})")
     with stem.with_suffix(".csv").open("w", newline="") as f:
@@ -48,14 +51,15 @@ def decode(raw: bytes, stem: pathlib.Path) -> str:
             v = fmt.unpack_from(raw, HEADER.size + i * fmt.size)
             (t, mode, fl, roll, pitch, yaw, p, q, r, alt, ref, mv, fr, fl_, rr, rl, sx, sy, sz, front) = v[:20]
             below, sr = (v[20], v[21] / 100) if fmt is not SAMPLE_V1 else ("", "")
-            extra = [""] * 8
-            if fmt is SAMPLE:
-                ax, ay, az, baro, baro_c, below_mm, front_mm = v[22:]
+            extra = [""] * 11
+            if fmt in (SAMPLE_V3, SAMPLE):
+                ax, ay, az, baro, baro_c, below_mm, front_mm = v[22:29]
                 pa = 80000 + baro / 2 if baro else None
                 if pa and p0 is None:
                     p0 = pa
                 balt = f"{44330 * (1 - (pa / p0) ** 0.1903):.3f}" if pa else ""
-                extra = [ax / 1000, ay / 1000, az / 1000, pa or "", baro_c / 100, balt, below_mm, front_mm]
+                nn = [v[29] / 100, v[30], v[31]] if fmt is SAMPLE else [""] * 3
+                extra = [ax / 1000, ay / 1000, az / 1000, pa or "", baro_c / 100, balt, below_mm, front_mm, *nn]
             w.writerow([f"{(t - t0) / 1000:.2f}", MODES.get(mode, mode), fl & 1, (fl >> 1) & 1,
                         roll / 100, pitch / 100, yaw / 100, p / 10, q / 10, r / 10, alt / 1000, ref / 1000,
                         mv / 1000, fr, fl_, rr, rl, sx / 100, sy / 100, sz / 100, front, below, sr, *extra])

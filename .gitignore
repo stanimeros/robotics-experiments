@@ -16,3 +16,6 @@ logs/
 # Kept local only: order numbers, device MAC, firmware dumps
 hardware.md
 firmware-backups/
+
+# Neural network outputs (plots from private logs, trained models)
+experiments/2026-12-stampfly/nn/out/
