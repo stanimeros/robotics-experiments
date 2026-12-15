@@ -67,7 +67,6 @@ void nn_pilot_update(void) {
             for (int k = 0; k < 4; k++) A_hist[h][k] = 0;
         for (int k = 0; k < 4; k++) Nn_out[k] = 0;
         Integ = Ir = Ip = Iy = 0;
-        Yaw_hold  = Yaw_angle;
         Was_press = Braking = false;
         div       = 0;
         last_us   = 0;
@@ -80,6 +79,9 @@ void nn_pilot_update(void) {
 
     const uint32_t t0 = micros();
     const float dt    = last_us ? fminf((t0 - last_us) * 1e-6f, DT_MAX) : NN_PERIOD / 400.0f;
+    // First step in the air: take the heading now. start_flight() resets the AHRS, which jumps the yaw to -180 deg;
+    // a hold taken while parked made the network see up to 52 deg of error all flight (fw <= 0.6.3, yaw pinned 0.85).
+    if (!last_us) Yaw_hold = Yaw_angle;
     last_us           = t0;
 
     // tilt: the PID chain's own targets (sticks, expo, obstacle guard), errors as in angle_control()

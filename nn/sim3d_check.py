@@ -16,7 +16,8 @@ import sim3d as S
 
 FLIGHTS = ["v3/flight-0010", "v3/flight-0011", "v3/flight-0012", "v3/flight-0013",
            "v4/flight-0001", "v4/flight-0003", "v4/flight-0004", "v4/flight-0005"]
-FIXED = ["v4/flight-0006", "v4/flight-0007"]  # fw 0.5.0+: angles measured correctly (older ones under-read fast motion)
+FIXED = ["v4/flight-0006", "v4/flight-0007",  # fw 0.5.0+: angles measured correctly (older ones under-read fast motion)
+         "v5/flight-0002", "v5/flight-0005", "v5/flight-0006"]  # fw 0.6.x
 
 
 def load(name):
@@ -39,11 +40,20 @@ def follow(t, angle_deg, stick):
     return best[2], best[1]
 
 
-def stats(t, roll, pitch, p, q, r, sx, sy):
+def stats(t, roll, pitch, p, q, r, sx, sy, alt_err=None, thrust=None, sz=None):
     gx, lx = follow(t, roll, sx)
     gy, ly = follow(t, pitch, -sy)  # STICK_PITCH_SIGN = -1: forward stick = nose down
-    return dict(roll_sd=np.std(roll), pitch_sd=np.std(pitch), p_sd=np.std(p), q_sd=np.std(q), r_sd=np.std(r),
-                gain=np.nanmean([gx, gy]), delay=np.nanmean([lx, ly]))
+    d = dict(roll_sd=np.std(roll), pitch_sd=np.std(pitch), p_sd=np.std(p), q_sd=np.std(q), r_sd=np.std(r),
+             gain=np.nanmean([gx, gy]), delay=np.nanmean([lx, ly]))
+    if alt_err is not None:  # height hold, only while up/down is not pressed
+        still = np.abs(sz) < 0.2
+        d["alt_cm"] = 100 * np.sqrt(np.mean(np.square(alt_err[still])))
+        d["thr_sd"] = np.std(thrust[still])  # thrust push, in the network's units (1 = +15% of hover)
+    return d
+
+
+def thrust_push(duty, vbat):
+    return (duty / S.hover_duty(vbat) - 1) / 0.15
 
 
 def fly(seg, n=8, rot_noise=None, seed=1):
@@ -57,7 +67,7 @@ def fly(seg, n=8, rot_noise=None, seed=1):
     s.stick_left[:] = s.xy_left[:] = 1e9
     c = S.FirmwarePID3D(n)
     cols = {k: seg[k].to_numpy()[idx] for k in ("stick_x", "stick_y", "stick_z", "stick_r", "vbat")}
-    out = []
+    out, hgt = [], []
 
     def pilot(i):
         s.stick[:], s.stick_x[:], s.stick_y[:] = cols["stick_z"][i], cols["stick_x"][i], cols["stick_y"][i]
@@ -72,18 +82,24 @@ def fly(seg, n=8, rot_noise=None, seed=1):
         s.step4(c(s))
         if i % 13 == 0:  # ~25 Hz like the black box
             out.append(np.degrees(np.stack([s.roll, s.pitch, s.p, s.q, s.r], 1)))
-    out = np.array(out)  # T x n x 5
+            hgt.append(np.stack([s.z_est - c.height.alt_ref, thrust_push(c.duty.mean(1), s.v_oc - 0.08)], 1))
+    out, hgt = np.array(out), np.array(hgt)  # T x n x 5, T x n x 2
     ts = np.arange(len(out)) * 13 / S.LOOP_HZ
     sx, sy = np.interp(ts, t, seg.stick_x), np.interp(ts, t, seg.stick_y)
-    res = [stats(ts, *out[:, j].T, sx, sy) for j in range(n)]
+    sz = np.interp(ts, t, seg.stick_z)
+    res = [stats(ts, *out[:, j].T, sx, sy, hgt[:, j, 0], hgt[:, j, 1], sz) for j in range(n)]
     return {k: np.nanmean([r[k] for r in res]) for k in res[0]}
 
 
 def main(fit=False, flights=None):
     global FLIGHTS
     FLIGHTS = flights or FLIGHTS
-    real = {f: stats(load(f).t.to_numpy(), *[load(f)[k].to_numpy() for k in ("roll", "pitch", "p", "q", "r",
-                                                                                   "stick_x", "stick_y")]) for f in FLIGHTS}
+    def real_stats(f):
+        d = load(f)
+        return stats(d.t.to_numpy(), *[d[k].to_numpy() for k in ("roll", "pitch", "p", "q", "r", "stick_x", "stick_y")],
+                     (d.alt - d.alt_ref).to_numpy(), thrust_push(d.duty, d.vbat).to_numpy(), d.stick_z.to_numpy())
+
+    real = {f: real_stats(f) for f in FLIGHTS}
     keys = list(next(iter(real.values())))
     mean = lambda d: {k: np.nanmean([v[k] for v in d.values()]) for k in keys}
     fmt = lambda d: "  ".join(f"{k} {d[k]:6.2f}" for k in keys)
