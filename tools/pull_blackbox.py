@@ -20,7 +20,7 @@ v5: the pilot network in shadow mode: nn_t, nn_r, nn_p, nn_y (its thrust and rol
 (boot self-test), nn_us (forward pass time), and loop_max_us (slowest loop since the previous sample; > 2500 = a lost
 timer tick). v4 had the (removed) height network: its nn_a is shown as nn_t.
 nn_ok (its boot self-test), nn_us (forward pass time).
-Format: experiments/2026-12-stampfly/src/blackbox.cpp.
+Format: firmware/src/blackbox.cpp.
 """
 import argparse
 import csv

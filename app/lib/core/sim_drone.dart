@@ -1,5 +1,5 @@
 // A fake drone for testing the UI without hardware (works in the iOS Simulator).
-// Mirrors the firmware's mission logic (experiments/2026-12-stampfly/src/mission.cpp):
+// Mirrors the firmware's mission logic (firmware/src/mission.cpp):
 // CAL -> PARK; takeoff -> FLY, climb to 0.60 m, hover 15 s -> LAND -> PARK; kill -> PARK at once.
 // Any stick input turns the hop timer off; up/down moves the target height.
 // A wall stands 1.5 m ahead of the takeoff spot, to try the obstacle stop (forward blocked under 0.40 m).

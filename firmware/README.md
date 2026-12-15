@@ -1,14 +1,22 @@
-# Stamp Fly: autonomous hop with a phone kill switch
+# StampFly firmware
 
-**Goal:** the drone flies by itself (take off, hover, land) while the phone app only watches and can stop it. No manual steering.
+The drone side of the project: flight control (the PID chain today, the pilot network in shadow mode), the BLE link to
+the app, failsafes, and the black box flight recorder that everything in `../nn/` is calibrated on.
 
 **Hardware:** M5Stamp Fly v1.1 (ESP32-S3, IMU, barometer, ToF distance sensors facing down and forward, 300mAh LiPo; no optical flow, so no position hold). iPhone with the app in `app/`.
 
 ## What changed from the stock firmware
-Based on [m5stack/M5StampFly](https://github.com/m5stack/M5StampFly) (MIT, original authors Kouhei Ito and M5Stack). The flight control code is untouched.
+Based on [m5stack/M5StampFly](https://github.com/m5stack/M5StampFly) (MIT, original authors Kouhei Ito and M5Stack).
 
-- `src/rc.cpp`: the ESP-NOW joystick link is replaced by BLE using the [RoboLink protocol](../../docs/robolink-protocol.md).
-- `src/mission.cpp` (new): the hop mission and failsafes.
+- `src/rc.cpp`: the ESP-NOW joystick link is replaced by BLE using the [RoboLink protocol](../docs/robolink-protocol.md).
+- `src/mission.cpp` (new): the hop mission and failsafes; sticks and the obstacle stop also work while landing.
+- `src/blackbox.cpp` (new): flight recorder (25 Hz, plus one 2 s fast tilt burst per flight), pulled over WiFi.
+- `src/i2c_task.cpp` (new): the slow I2C sensors (ToFs, barometer, battery) on their own core. Reading them in the
+  flight loop made it run at 338 Hz with 5 ms gaps instead of 400 Hz.
+- `src/sensor.cpp`: the attitude filter gets the real time step (it assumed 400 Hz, so every turn read 16% short).
+- `src/nn_pilot.cpp` (new): the pilot network in **shadow mode**: it computes thrust and roll/pitch/yaw push next to
+  the PID every 2nd loop and only records them. Weights come from `../nn/rl_pilot.py export`.
+- Height hold: barometer + ToF, surface steps (tables, beds) kept out of the height; tuned gains.
 - `platformio.ini`: platform and libraries pinned. The newest ESP32 platform does not build this code.
 
 ## Behaviour
@@ -29,7 +37,7 @@ Takeoff is refused unless the drone is parked, the app is connected, the battery
 ## Setup
 - **Flash over USB:** unplug the battery, connect USB-C, then `pio run -t upload` in this folder. The port shows up as `/dev/cu.usbmodem*`.
 - **Flash over WiFi (OTA):** put your WiFi name and password in `src/secrets.h` (gitignored, template in `src/secrets.example.h`) and flash once over USB. After that, with the drone on battery, parked, and the Mac on the same WiFi: `pio run -e ota -t upload`. The app shows "OTA ready at stampfly.local" when it joins the WiFi. macOS may ask to allow incoming connections for Python: allow it.
-- **Restore stock firmware:** see `../../firmware-backups/README.md`.
+- **Restore stock firmware:** see `../firmware-backups/README.md` (kept local).
 - **App:** `cd app && flutter run` on the iPhone. The scan list also has a **Simulated StampFly** for testing the UI without the drone.
 - **Logs for analysis:** the drone records each flight (black box, `src/blackbox.cpp`) and keeps about 10 in flash. With it parked and on WiFi, `python3 tools/pull_blackbox.py` on the Mac pulls them into `logs/blackbox/vN/` (one folder per record format) as CSV.
 

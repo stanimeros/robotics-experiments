@@ -18,4 +18,4 @@ hardware.md
 firmware-backups/
 
 # Neural network outputs (plots from private logs, trained models)
-experiments/2026-12-stampfly/nn/out/
+nn/out/

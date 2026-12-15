@@ -9,7 +9,7 @@ import pathlib
 import numpy as np
 import pandas as pd
 
-LOG_DIR = pathlib.Path(__file__).resolve().parents[3] / "logs" / "blackbox"
+LOG_DIR = pathlib.Path(__file__).resolve().parents[1] / "logs" / "blackbox"
 G = 9.81
 MOTORS = ["m_fr", "m_fl", "m_rr", "m_rl"]
 GAP_S = 0.08  # longer than this between samples starts a new segment
