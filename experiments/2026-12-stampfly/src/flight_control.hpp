@@ -117,6 +117,7 @@ extern const float alt_eta;
 extern const float alt_period;
 
 extern volatile float Interval_time;
+extern volatile uint16_t Loop_max_us;  // slowest loop body (us) since the black box last sampled it
 
 // Offset
 extern volatile float Roll_angle_offset, Pitch_angle_offset, Yaw_angle_offset;

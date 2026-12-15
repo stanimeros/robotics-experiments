@@ -24,6 +24,7 @@
  */
 
 #include "sensor.hpp"
+#include "i2c_task.hpp"
 #include "baro.hpp"
 #include "imu.hpp"
 #include "tof.hpp"
@@ -197,6 +198,9 @@ void sensor_init() {
     raw_az_d_filter.set_parameter(0.1, 0.0025);  // alt158
     az_filter.set_parameter(0.1, 0.0025);        // alt158
     alt_filter.set_parameter(0.005, 0.0025);
+
+    // From here on the ToFs, barometer and battery monitor are read by their own task (i2c_task.hpp)
+    i2c_task_start();
 }
 
 float sensor_read(void) {
@@ -305,24 +309,17 @@ float sensor_read(void) {
         // Get Altitude (30Hz)
         Az = az_filter.update(-Accel_z_d, sens_interval);
 
-        if (dcnt > interval) {
-            if (ToF_bottom_data_ready_flag) {
+        {
+            static uint32_t tof_seen = 0;
+            if (Tof_seq != tof_seen) {  // a new bottom ToF reading from the I2C task
+                tof_seen                   = Tof_seq;
                 dcnt                       = 0u;
                 old_alt_time               = alt_time;
-                alt_time                   = micros() * 1.0e-6;
+                alt_time                   = Tof_t_us * 1.0e-6;
                 h                          = alt_time - old_alt_time;
-                ToF_bottom_data_ready_flag = 0;
-
-                // 距離の値の更新
-                // old_range[0] = dist;
-                RawRange = tof_bottom_get_range();
-                // Front ToF: every cycle while parked (stock), about 10 Hz in flight (obstacle stop)
-                static uint8_t front_cnt = 0;
-                if (Mode == PARKING_MODE || ++front_cnt >= 3) {
-                    front_cnt     = 0;
-                    RawRangeFront = tof_front_get_range();
-                    Front_mm      = RawRangeFront > 0 ? RawRangeFront : 9999;
-                }
+                RawRange      = Tof_bottom_mm;
+                RawRangeFront = Tof_front_mm;
+                Front_mm      = RawRangeFront > 0 ? RawRangeFront : 9999;
                 // USBSerial.printf("%9.6f %d\n\r", Elapsed_time, RawRange);
                 if (RawRange > 20) {
                     Range = RawRange;
@@ -414,8 +411,7 @@ float sensor_read(void) {
                 // USBSerial.printf("%9.6f, %9.6f, %9.6f, %9.6f, %9.6f\r\n",Elapsed_time,Altitude/1000.0,  Altitude2,
                 // Alt_velocity,-(Accel_z_raw - Accel_z_offset)*9.81/(-Accel_z_offset));
             }
-        } else
-            dcnt++;
+        }
 
         Clearance = (float)Range / 1000.0f;
         if (Baro_pa > 0.0f) {
@@ -449,8 +445,7 @@ float sensor_read(void) {
     }
 
     // Battery voltage check
-    Voltage   = ina3221.getVoltage(INA3221_CH2);
-    baro_update();
+    Voltage   = Vbat_raw;  // read by the I2C task (as is the barometer)
     filterd_v = voltage_filter.update(Voltage, Control_period);
 
     if (Under_voltage_flag != UNDER_VOLTAGE_COUNT) {

@@ -4,7 +4,8 @@ For each flight with today's gains: how much it tilts and rotates (sd of roll, p
 follows the stick (gain and delay of roll/pitch vs the stick's tilt target). Same numbers from the black box.
 
     .venv/bin/python sim3d_check.py            # compare
-    .venv/bin/python sim3d_check.py --fit      # also search the rotation turbulence strength that matches best
+    .venv/bin/python sim3d_check.py --fit      # search the restoring-push and turbulence strengths that match best
+    .venv/bin/python sim3d_check.py --fixed    # only flights with correct angles (fw 0.5.0+)
 """
 import sys
 
@@ -15,6 +16,7 @@ import sim3d as S
 
 FLIGHTS = ["v3/flight-0010", "v3/flight-0011", "v3/flight-0012", "v3/flight-0013",
            "v4/flight-0001", "v4/flight-0003", "v4/flight-0004", "v4/flight-0005"]
+FIXED = ["v4/flight-0006", "v4/flight-0007"]  # fw 0.5.0+: angles measured correctly (older ones under-read fast motion)
 
 
 def load(name):
@@ -77,18 +79,22 @@ def fly(seg, n=8, rot_noise=None, seed=1):
     return {k: np.nanmean([r[k] for r in res]) for k in res[0]}
 
 
-def main(fit=False):
+def main(fit=False, flights=None):
+    global FLIGHTS
+    FLIGHTS = flights or FLIGHTS
     real = {f: stats(load(f).t.to_numpy(), *[load(f)[k].to_numpy() for k in ("roll", "pitch", "p", "q", "r",
                                                                                    "stick_x", "stick_y")]) for f in FLIGHTS}
     keys = list(next(iter(real.values())))
     mean = lambda d: {k: np.nanmean([v[k] for v in d.values()]) for k in keys}
     fmt = lambda d: "  ".join(f"{k} {d[k]:6.2f}" for k in keys)
     print("real drone :", fmt(mean(real)))
-    scales = (0.5, 1.0, 2.0, 3.0, 4.0) if fit else (None,)
-    for sc in scales:
-        simd = {f: fly(load(f), rot_noise=sc) for f in FLIGHTS}
-        print(f"sim{'' if sc is None else f' x{sc}':8s}:", fmt(mean(simd)))
+    if not fit:
+        print("sim        :", fmt(mean({f: fly(load(f)) for f in FLIGHTS})))
+        return
+    for k in (S.K_FLAP,):
+        for sc in (1.0, 3.0, 6.0, 10.0, 15.0):
+            print(f"sim flap {k:5.0f} turb x{sc}:", fmt(mean({f: fly(load(f), rot_noise=sc) for f in FLIGHTS})))
 
 
 if __name__ == "__main__":
-    main("--fit" in sys.argv)
+    main("--fit" in sys.argv, FIXED if "--fixed" in sys.argv else None)

@@ -42,6 +42,8 @@ class _DroneViewState extends State<DroneView> {
     final takingOff = mode == 'FLY' && (d.num('alt') ?? 0) < 0.1 && (d.num('ft') ?? 0) < 4;
     final (status, color) = takingOff ? ('Taking off', Hud.cyan) : _status(mode, killed, connected);
     final flying = connected && mode == 'FLY';
+    // While landing, tilt and turn still steer (the drone ignores up/down then): fw 0.5.2+
+    final steering = connected && (mode == 'FLY' || mode == 'LAND');
 
     // Top bar, full width: back to the device list, status, then the numbers
     final topBar = HudPanel(
@@ -120,12 +122,12 @@ class _DroneViewState extends State<DroneView> {
         ),
       ],
     );
-    Widget pair(IconData a, IconData b, void Function(double) set) => Column(
+    Widget pair(IconData a, IconData b, bool enabled, void Function(double) set) => Column(
       mainAxisAlignment: MainAxisAlignment.center,
       children: [
-        PressButton(icon: a, enabled: flying, onChanged: (on) => set(on ? 1 : 0)),
+        PressButton(icon: a, enabled: enabled, onChanged: (on) => set(on ? 1 : 0)),
         const SizedBox(height: 12),
-        PressButton(icon: b, enabled: flying, onChanged: (on) => set(on ? -1 : 0)),
+        PressButton(icon: b, enabled: enabled, onChanged: (on) => set(on ? -1 : 0)),
       ],
     );
 
@@ -148,7 +150,7 @@ class _DroneViewState extends State<DroneView> {
                       Center(
                         child: DragPad(
                           size: 170,
-                          enabled: flying,
+                          enabled: steering,
                           onChanged: (x, y) => d.setSticks(x: x, y: y),
                         ),
                       ),
@@ -162,9 +164,9 @@ class _DroneViewState extends State<DroneView> {
                       ),
                       const SizedBox(width: 24),
                       // Right thumb: turn (top right, bottom left), up/down moves the target height
-                      pair(Icons.rotate_right, Icons.rotate_left, (v) => d.setSticks(r: v)),
+                      pair(Icons.rotate_right, Icons.rotate_left, steering, (v) => d.setSticks(r: v)),
                       const SizedBox(width: 12),
-                      pair(Icons.keyboard_arrow_up, Icons.keyboard_arrow_down, (v) => d.setSticks(z: v)),
+                      pair(Icons.keyboard_arrow_up, Icons.keyboard_arrow_down, flying, (v) => d.setSticks(z: v)),
                     ],
                   ),
                 ),

@@ -4,6 +4,6 @@
 
 bool baro_init(void);   // true if a BMP280 answered (0x76 or 0x77)
 bool baro_ok(void);     // found at boot
-void baro_update(void); // call from the 400 Hz loop; reads at 25 Hz
+void baro_update(void); // one reading; called at 25 Hz by the I2C task (i2c_task.cpp)
 extern volatile float Baro_pa;  // pressure, Pa (0 = no barometer)
 extern volatile float Baro_c;   // its temperature, deg C

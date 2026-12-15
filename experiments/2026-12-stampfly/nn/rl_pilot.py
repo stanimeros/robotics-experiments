@@ -1,0 +1,407 @@
+"""PPO training of the full StampFly pilot network: sticks + sensors -> thrust and roll/pitch/yaw push -> mixer -> motors.
+
+It replaces the whole PID chain (tilt, rotation speed, heading hold, height). Only the firmware's mixer (fixed
+geometry) and the motor duty filter stay. Outputs are limited: thrust within +-15% of hover, each push within the
+LIM_* duty differences below, every motor within 0..0.95.
+
+Training, in sim3d.py (calibrated on the black box):
+  1. warm start: the network copies the simulated firmware PID (behaviour cloning)
+  2. PPO, with a curriculum that ramps in the problems seen in the logs: weak motor, battery sag, level
+     calibration error, stronger air, hits
+
+    .venv/bin/python rl_pilot.py train [--steps 1.2e7]   # -> out/pilot_policy.zip
+    .venv/bin/python rl_pilot.py compare                  # network vs firmware PID, scenario by scenario
+    .venv/bin/python rl_pilot.py bc                       # warm start only (copies the PID) -> out/pilot_bc.zip
+    .venv/bin/python rl_pilot.py export [--policy FILE]   # -> ../src/nn_pilot_weights.h
+"""
+import argparse
+import pathlib
+
+import numpy as np
+import torch
+from gymnasium import spaces
+from stable_baselines3.common.callbacks import BaseCallback
+from stable_baselines3.common.vec_env import VecEnv
+
+import sim
+import sim3d as S
+
+OUT = pathlib.Path(__file__).resolve().parent / "out"
+POLICY = OUT / "pilot_policy.zip"
+BC_POLICY = OUT / "pilot_bc.zip"
+PERIOD = 2             # network runs every 2nd loop (~165 Hz at 330 Hz)
+EPISODE_S = 10.0
+LIM_T = 0.15           # thrust: +-15% of hover duty (the firmware's height clamp)
+LIM_RP = 0.20          # roll / pitch push: duty difference per motor
+LIM_Y = 0.15           # yaw push
+I_TAU = 2.0            # s, height integral
+TILT_I_TAU = 1.0       # s, tilt error integrals (off-centre weight, calibration error)
+N_OBS, N_ACT = 21, 4
+
+
+def wrap(a):
+    return (a + np.pi) % (2 * np.pi) - np.pi
+
+
+def mixer(T, R, P, Y):
+    """Duty of FR, FL, RR, RL from thrust duty and pushes, with the firmware mixer's signs."""
+    return np.stack([T - R + P + Y, T + R + P - Y, T - R - P - Y, T + R - P + Y], 1)
+
+
+class Pilot:
+    """Everything the network sees, and how its outputs become motor duties. Mirrors the firmware code to come."""
+
+    def __init__(self, n, dt):
+        self.n, self.dt = n, dt
+        self.z_hold = np.zeros(n)
+        self.integ = np.zeros(n)
+        self.ir = np.zeros(n)
+        self.ip = np.zeros(n)
+        self.yaw_hold = np.zeros(n)
+        self.was_press = np.zeros(n, bool)
+        self.braking = np.zeros(n, bool)
+        self.brake_t = np.zeros(n)
+        self.a_prev = np.zeros((n, N_ACT))
+        self.duty = np.zeros((n, 4))
+
+    def reset(self, m, s):
+        self.z_hold[m] = s.z_est[m]
+        self.yaw_hold[m] = s.yaw_m[m]
+        for a in (self.integ, self.ir, self.ip, self.brake_t):
+            a[m] = 0
+        self.was_press[m] = self.braking[m] = False
+        self.a_prev[m] = 0
+        self.duty[m] = sim.hover_duty(s.v_oc[m])[:, None]
+
+    def targets(self, s):
+        roll_ref = S.stick_tilt_ref(s.stick_x)
+        pitch_ref = S.stick_tilt_ref(S.STICK_PITCH_SIGN * s.stick_y)
+        return roll_ref, pitch_ref
+
+    def obs(self, s):
+        dt = self.dt
+        roll_ref, pitch_ref = self.targets(s)
+        er, ep = roll_ref - s.roll_m, pitch_ref - s.pitch_m
+        self.ir += (np.clip(er, -0.2, 0.2) - self.ir) * dt / TILT_I_TAU
+        self.ip += (np.clip(ep, -0.2, 0.2) - self.ip) * dt / TILT_I_TAU
+        turning = s.stick_r != 0
+        self.yaw_hold = np.where(turning, s.yaw_m, self.yaw_hold)
+        eh = wrap(self.yaw_hold - s.yaw_m)
+        # height, like the firmware: the target follows the drone while the button is held and while braking after it
+        pressing = np.abs(s.stick) >= 0.2
+        released = self.was_press & ~pressing
+        self.brake_t = np.where(released, 0.0, self.brake_t + dt)
+        self.braking = ~pressing & (self.braking | released) & ~((np.abs(s.vz_est_n) < 0.05) | (self.brake_t > 400 / 330))
+        self.was_press = pressing
+        low = (s.z_est < 0.2) & (s.stick > -0.2)
+        following = pressing | self.braking | low
+        self.z_hold = np.where(following, s.z_est, self.z_hold)
+        vz_cmd = np.where(low, np.maximum(s.vz_cmd, 0.15), s.vz_cmd)
+        e = self.z_hold - s.z_est
+        err = np.clip(e, -0.3, 0.3) + np.where(following, 0.5 * np.clip(vz_cmd - s.vz_est_n, -0.5, 0.5), 0.0)
+        self.integ += (err - self.integ) * dt / I_TAU
+        self._e = (er, ep, eh, e, vz_cmd)
+        return np.concatenate([np.stack([
+            roll_ref / 0.2, pitch_ref / 0.2, np.clip(er / 0.2, -3, 3), np.clip(ep / 0.2, -3, 3),
+            np.clip(s.p_m / 3, -3, 3), np.clip(s.q_m / 3, -3, 3), np.clip(s.r_m / 3, -3, 3),
+            s.stick_r, np.clip(eh / 0.5, -3, 3),
+            np.clip(e / 0.3, -3, 3), np.clip(s.vz_est_n / 0.5, -3, 3), vz_cmd / sim.PILOT_VZ,
+            following.astype(float), self.integ / 0.1, (s.vmeas - 3.8) / 0.3,
+            self.ir / 0.05, self.ip / 0.05], 1), self.a_prev], 1).astype(np.float32)
+
+    def to_duty(self, a, s):
+        a = np.clip(a, -1, 1)
+        T = sim.hover_duty(s.vmeas) * (1 + LIM_T * a[:, 0])
+        return mixer(T, LIM_RP * a[:, 1], LIM_RP * a[:, 2], LIM_Y * a[:, 3])
+
+    def filt(self, target, loop_dt):
+        self.duty = self.duty * 0.003 / (0.003 + loop_dt) + target * loop_dt / (0.003 + loop_dt)
+        return np.clip(self.duty, 0.0, 0.95)
+
+    @staticmethod
+    def from_duty(duty4, s):
+        """Inverse of to_duty: the action that the firmware PID's motor duties correspond to (for the warm start)."""
+        fr, fl, rr, rl = duty4.T
+        T = duty4.mean(1)
+        return np.clip(np.stack([(T / sim.hover_duty(s.vmeas) - 1) / LIM_T,
+                                 (fl + rl - fr - rr) / 4 / LIM_RP,
+                                 (fr + fl - rr - rl) / 4 / LIM_RP,
+                                 (fr + rl - fl - rr) / 4 / LIM_Y], 1), -1, 1)
+
+
+def apply_issues(s, m, d, rng):
+    """The problems from the logs, at difficulty d (0 = clean drone, 1 = full): see the table in the README."""
+    k = m.sum()
+    if k == 0 or d <= 0:
+        return
+    weak = rng.random(k) < 0.25 * d  # one weak motor (damaged prop, hair): 75-90%
+    km = s.k_mot[m]
+    idx = rng.integers(0, 4, k)
+    km[np.arange(k)[weak], idx[weak]] *= rng.uniform(0.75, 0.9, weak.sum())
+    s.k_mot[m] = km
+    s.r_bat[m] *= rng.uniform(1, 1 + 2 * d, k)                                  # battery sags harder
+    s.v_oc[m] = np.where(rng.random(k) < 0.3 * d, rng.uniform(3.4, 3.6, k), s.v_oc[m])  # tired battery
+    s.off_r[m] = np.radians(rng.uniform(-2, 2, k) * d)                          # level calibration error
+    s.off_p[m] = np.radians(rng.uniform(-2, 2, k) * d)
+    s.air_sd[m] *= rng.uniform(0.5, 1 + d, k)                                   # air
+    s.bias_p[m] *= 1 + d
+    s.bias_q[m] *= 1 + d
+
+
+class PilotEnv(VecEnv):
+    def __init__(self, n=64, seed=0):
+        self.s = S.Sim3D(n, seed, randomize=True, hits=False)
+        self.c = Pilot(n, PERIOD / S.LOOP_HZ)
+        self.rng = np.random.default_rng(seed + 1)
+        self.difficulty = 0.0
+        super().__init__(n, spaces.Box(-5, 5, (N_OBS,), np.float32), spaces.Box(-1, 1, (N_ACT,), np.float32))
+        self.ep_ret = np.zeros(n)
+        self.ep_len = np.zeros(n, int)
+
+    def _reset(self, m):
+        self.s.reset(m)
+        apply_issues(self.s, m, self.difficulty, self.rng)
+        self.s.hits = self.difficulty >= 0.5
+        self.s.pilot()
+        self.c.reset(m, self.s)
+
+    def reset(self):
+        self._reset(np.ones(self.num_envs, bool))
+        return self.c.obs(self.s)
+
+    def step_async(self, actions):
+        self._a = actions
+
+    def step_wait(self):
+        s, c = self.s, self.c
+        a = np.clip(self._a, -1, 1)
+        target = c.to_duty(a, s)
+        crashed = np.zeros(self.num_envs, bool)
+        for _ in range(PERIOD):
+            s.pilot()
+            crashed |= s.step4(c.filt(target, 1 / S.LOOP_HZ))
+        obs = c.obs(s)
+        er, ep, eh, e, vz_cmd = c._e
+        turning = s.stick_r != 0
+        yaw_err = np.where(turning, np.abs(s.r - S.YAW_TURN_RATE * s.stick_r) / 1.5, np.abs(eh) / 0.3)
+        rew = (1.0
+               - 0.5 * (np.abs(er) + np.abs(ep)) / 0.05          # tilt follows the stick (0.05 rad ~ 3 deg)
+               - 0.3 * np.minimum(yaw_err, 3)                    # turn rate / heading hold
+               - np.abs(e) / 0.15 - np.abs(s.vz - vz_cmd) / 0.3  # height
+               - 0.02 * (np.abs(s.p) + np.abs(s.q))              # no wobble
+               - 0.5 * np.abs(a - c.a_prev).sum(1)               # smooth motors
+               - 0.05 * (a ** 2).sum(1))
+        rew = np.maximum(rew, -5) - 200 * crashed
+        c.a_prev = a
+        self.ep_ret += rew
+        self.ep_len += 1
+        done = crashed | (s.t >= EPISODE_S)
+        infos = [{} for _ in range(self.num_envs)]
+        if done.any():
+            for i in np.flatnonzero(done):
+                infos[i] = {"terminal_observation": obs[i].copy(), "TimeLimit.truncated": not crashed[i],
+                            "episode": {"r": self.ep_ret[i], "l": self.ep_len[i]}}
+            self.ep_ret[done] = 0
+            self.ep_len[done] = 0
+            s.t[done] = 0
+            self._reset(done)
+            obs[done] = c.obs(s)[done]
+        return obs, rew.astype(np.float32), done, infos
+
+    def close(self):
+        pass
+
+    def get_attr(self, name, indices=None):
+        return [getattr(self, name)] * self.num_envs
+
+    def set_attr(self, name, value, indices=None):
+        setattr(self, name, value)
+
+    def env_method(self, *a, **k):
+        return [None] * self.num_envs
+
+    def env_is_wrapped(self, wrapper_class, indices=None):
+        return [False] * self.num_envs
+
+    def seed(self, seed=None):
+        return [seed] * self.num_envs
+
+
+class Curriculum(BaseCallback):
+    """Problems ramp in from 0 to full over the first 60% of training."""
+
+    def __init__(self, total):
+        super().__init__()
+        self.total = total
+
+    def _on_step(self):
+        self.training_env.difficulty = min(1.0, self.num_timesteps / (0.6 * self.total))
+        return True
+
+
+def warm_start(model, env, seconds=60.0):
+    """Behaviour cloning: the network's mean action learns to copy the simulated firmware PID."""
+    s, c, n = env.s, env.c, env.num_envs
+    pid = S.FirmwarePID3D(n)
+    m = np.ones(n, bool)
+    env.reset()
+    pid.reset(m, s)
+    X, Y = [], []
+    for k in range(int(seconds * S.LOOP_HZ / PERIOD)):
+        x = c.obs(s)
+        y = None
+        for _ in range(PERIOD):
+            s.pilot()
+            d = pid(s)
+            if y is None:
+                y = Pilot.from_duty(d, s)  # the PID's answer right after this observation
+            dead = s.step4(d)
+        X.append(x)
+        Y.append(y)
+        c.a_prev = y
+        if dead.any() or s.t[0] >= EPISODE_S:
+            s.t[:] = 0
+            env._reset(m)
+            pid.reset(m, s)
+    X, Y = torch.as_tensor(np.concatenate(X)), torch.as_tensor(np.concatenate(Y), dtype=torch.float32)
+    p = model.policy
+    params = list(p.mlp_extractor.policy_net.parameters()) + list(p.action_net.parameters())
+    opt = torch.optim.Adam(params, lr=1e-3)
+    for i in range(4000):
+        b = torch.randint(0, len(X), (1024,))
+        mean = p.action_net(p.mlp_extractor.forward_actor(p.extract_features(X[b], p.pi_features_extractor)))
+        loss = ((mean - Y[b]) ** 2).mean()
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    print(f"warm start: copied the simulated PID on {len(X)} samples, error {loss.item():.4f}")
+
+
+def new_model(env):
+    from stable_baselines3 import PPO
+
+    return PPO("MlpPolicy", env, n_steps=256, batch_size=8192, n_epochs=5, learning_rate=2e-4, gamma=0.99,
+                gae_lambda=0.95, clip_range=0.2, verbose=1,
+                policy_kwargs=dict(net_arch=dict(pi=[64, 64], vf=[128, 128]), log_std_init=-1.5))
+
+
+def bc():
+    OUT.mkdir(exist_ok=True)
+    env = PilotEnv(64)
+    model = new_model(env)
+    warm_start(model, env)
+    model.save(BC_POLICY)
+    print("saved", BC_POLICY)
+
+
+def train(steps):
+    OUT.mkdir(exist_ok=True)
+    env = PilotEnv(64)
+    model = new_model(env)
+    warm_start(model, env)
+    model.learn(int(steps), callback=Curriculum(steps))
+    model.save(POLICY)
+    print("saved", POLICY)
+
+
+def mlp_weights(path=None):
+    from stable_baselines3 import PPO
+
+    p = PPO.load(path or POLICY, device="cpu").policy
+    layers = [m for m in p.mlp_extractor.policy_net if hasattr(m, "weight")] + [p.action_net]
+    return [(l.weight.detach().numpy(), l.bias.detach().numpy()) for l in layers]
+
+
+def nn_forward(w, x):
+    for k, (W, b) in enumerate(w):
+        x = x @ W.T + b
+        if k < len(w) - 1:
+            x = np.tanh(x)
+    return x
+
+
+SCENARIOS = {
+    "nominal drone": dict(randomize=False, d=0.0, hits=False),
+    "randomised drones": dict(randomize=True, d=0.0, hits=False),
+    "+ weak motor / sag / calibration / air": dict(randomize=True, d=1.0, hits=False),
+    "+ hits": dict(randomize=True, d=1.0, hits=True),
+}
+
+
+def run(ctl, n=128, seed=7, randomize=True, d=0.0, hits=False, seconds=EPISODE_S):
+    s = S.Sim3D(n, seed, randomize=randomize, hits=hits)
+    m = np.ones(n, bool)
+    apply_issues(s, m, d, np.random.default_rng(seed))
+    s.pilot()
+    pid = S.FirmwarePID3D(n)
+    pid.reset(m, s)
+    c = Pilot(n, PERIOD / S.LOOP_HZ)
+    c.reset(m, s)
+    w = mlp_weights() if ctl == "nn" else None
+    crashed = np.zeros(n, bool)
+    tilt, head, hgt = [], [], []
+    target = None
+    for k in range(int(seconds * S.LOOP_HZ)):
+        s.pilot()
+        if ctl == "pid":
+            duty = pid(s)
+            if k % PERIOD == 0:
+                c.obs(s)  # same error bookkeeping for the metrics
+        else:
+            if k % PERIOD == 0:
+                a = np.clip(nn_forward(w, c.obs(s)), -1, 1)
+                target = c.to_duty(a, s)
+                c.a_prev = a
+            duty = c.filt(target, 1 / S.LOOP_HZ)
+        crashed |= s.step4(duty)
+        if k % PERIOD == 0 and k > 0.5 * S.LOOP_HZ:
+            rr, pp = c.targets(s)
+            tilt.append(np.where(crashed, np.nan, np.degrees(np.hypot(rr - s.roll, pp - s.pitch))))
+            head.append(np.where(crashed | (s.stick_r != 0), np.nan, np.degrees(np.abs(c._e[2]))))
+            hgt.append(np.where(crashed, np.nan, 100 * np.abs(c._e[3])))
+    rms = lambda x: np.sqrt(np.nanmean(np.square(np.array(x))))
+    return dict(tilt=rms(tilt), heading=rms(head), height=rms(hgt), crashes=int(crashed.sum()))
+
+
+def compare():
+    print(f"{'':42s} {'tilt err':>9s} {'heading':>8s} {'height':>8s} {'crashes':>8s}   (128 drones x 10 s each)")
+    for name, kw in SCENARIOS.items():
+        for ctl in ("pid", "nn"):
+            r = run(ctl, **kw)
+            print(f"{name if ctl == 'pid' else '':38s} {ctl:4s} {r['tilt']:7.2f}deg {r['heading']:6.1f}deg "
+                  f"{r['height']:6.1f}cm {r['crashes']:8d}")
+
+
+def export(path):
+    """Weights as a C header for src/nn_pilot.cpp, with a test vector it checks itself against on boot."""
+    w = mlp_weights(path)
+    cf = lambda v: f"{float(v):.8e}f"
+    out = pathlib.Path(__file__).resolve().parent.parent / "src" / "nn_pilot_weights.h"
+    lines = [f"// Generated by nn/rl_pilot.py export from {pathlib.Path(path).name} -- do not edit.",
+             f"// Pilot network: obs[{N_OBS}] -> {w[0][0].shape[0]} -> {w[1][0].shape[0]} -> {N_ACT} (tanh).",
+             "#pragma once", f"#define NN_P_IN {N_OBS}", f"#define NN_P_HID {w[0][0].shape[0]}", f"#define NN_P_OUT {N_ACT}",
+             f'#define NN_P_NAME "{pathlib.Path(path).stem}"']
+    for k, (W, b) in enumerate(w):
+        lines.append(f"static const float NN_P_W{k}[{W.size}] = {{{', '.join(map(cf, W.ravel()))}}};")
+        lines.append(f"static const float NN_P_B{k}[{b.size}] = {{{', '.join(map(cf, b))}}};")
+    x = np.linspace(-1, 1, N_OBS, dtype=np.float32)[None]
+    lines.append(f"static const float NN_P_TEST_IN[{N_OBS}] = {{{', '.join(map(cf, x[0]))}}};")
+    lines.append(f"static const float NN_P_TEST_OUT[{N_ACT}] = {{{', '.join(map(cf, nn_forward(w, x)[0]))}}};")
+    out.write_text("\n".join(lines) + "\n")
+    print("wrote", out, f"({sum(W.size + b.size for W, b in w)} parameters)")
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("cmd", choices=["train", "bc", "compare", "export"])
+    ap.add_argument("--steps", type=float, default=1.2e7)
+    ap.add_argument("--policy", default=None)
+    a = ap.parse_args()
+    if a.cmd == "train":
+        train(a.steps)
+    elif a.cmd == "bc":
+        bc()
+    elif a.cmd == "export":
+        export(a.policy or (POLICY if POLICY.exists() else BC_POLICY))
+    else:
+        compare()

@@ -7,8 +7,8 @@ Physics, per control loop (~330 Hz, the drone's real rate), split into substeps:
   rotation   p' = A_roll * d/ex * (f_FL + f_RL - f_FR - f_RR) - D * p + bias + noise + hits
              q' = A_pitch * d/ex * (f_FR + f_FL - f_RR - f_RL) - D * q + bias + ...
              r' = A_yaw * d/ex * (f_FR + f_RL - f_FL - f_RR) - D_r * r + ...       (d = hover duty)
-             A in rad/s^2 per unit of mixer duty difference: fitted on the black box fast tilt burst
-             (v4 flight 5: roll 415, pitch 350, motor lag ~30 ms). Yaw not yet measurable: a wide prior.
+             A in rad/s^2 per unit of mixer duty difference: fitted on the black box fast tilt bursts
+             (v4 flights 5 and 6: roll 415/576, pitch 350/352, yaw 129, motor lag ~30 ms).
   attitude   Euler ZYX kinematics from the body rates.
 Sensors: gyro (noise, 3 ms filter like the firmware), attitude estimate (true + small noise), height/climb speed
 (as sim.py), battery under load.
@@ -23,9 +23,12 @@ from sim import G, hover_duty
 
 LOOP_HZ = 330.0                 # the drone's real loop rate (black box: 329-339 Hz)
 SUB = 3                         # physics substeps per loop
-A_ROLL, A_PITCH = 415.0, 350.0  # rad/s^2 per unit mixer duty difference (fitted)
-A_YAW = 40.0                    # prior: yaw has far less authority than roll/pitch
-ROT_NOISE = np.array([8.0, 8.0, 2.0])  # rad/s^2 turbulence on p, q, r (sim3d_check.py --fit)
+A_ROLL, A_PITCH = 500.0, 350.0  # rad/s^2 per unit mixer duty difference (bursts v4/5, v4/6: roll 415/576, pitch 350/352)
+A_YAW = 129.0                   # burst v4/6 (turn 70 deg/s, R2 0.74)
+K_FLAP, H_DRAG = 140.0, 0.5   # restoring tilt push per m/s of sideways speed (rad/s^2 per m/s; fitted on v4/6: the drone reaches ~55% of the stick's tilt), body drag (1/s)
+GYRO_NOISE = np.radians(0.7)  # rad/s, small: the real gyro is smooth (sample-to-sample corr 0.97 at 168 Hz in the bursts);
+                               # the real 8-11 deg/s jitter is real wobble -> ROT_NOISE
+ROT_NOISE = np.array([120.0, 120.0, 30.0])  # rad/s^2 turbulence on p, q, r: fitted on v4/6-7 (real p/q/r jitter 12/20/12 deg/s)
 STICK_TILT_SCALE, STICK_EXPO = 0.32, 0.5
 STICK_PITCH_SIGN = -1.0  # rc.hpp
 YAW_TURN_RATE, YAW_HOLD_KP, YAW_HOLD_MAX = np.radians(90), 2.0, np.radians(60)
@@ -51,7 +54,7 @@ class Sim3D(sim.Sim):
         if not hasattr(self, "roll"):
             n = self.n
             for k in ("roll pitch yaw p q r p_m q_m r_m roll_m pitch_m yaw_m A_r A_p A_y D_rp D_y "
-                      "bias_p bias_q bias_r stick_x stick_y stick_r xy_left rot_tau").split():
+                      "bias_p bias_q bias_r stick_x stick_y stick_r xy_left rot_tau u v k_flap off_r off_p").split():
                 setattr(self, k, np.zeros(n))
             self.k_mot = np.ones((n, 4))
             self.u4 = np.zeros((n, 4))
@@ -59,13 +62,14 @@ class Sim3D(sim.Sim):
             self.rot_noise = np.zeros((n, 3))
         super().reset(m)
         k = m.sum()
-        for a in ("roll pitch yaw p q r p_m q_m r_m roll_m pitch_m yaw_m stick_x stick_y stick_r".split()):
+        for a in ("roll pitch yaw p q r p_m q_m r_m roll_m pitch_m yaw_m stick_x stick_y stick_r u v off_r off_p".split()):
             getattr(self, a)[m] = 0
         self.yaw[m] = self.yaw_m[m] = self.rng.uniform(-np.pi, np.pi, k)
         self.A_r[m] = A_ROLL * self._u(0.7, 1.3, m, 1)
         self.A_p[m] = A_PITCH * self._u(0.7, 1.3, m, 1)
-        self.A_y[m] = A_YAW * self._u(0.5, 2.0, m, 1)
+        self.A_y[m] = A_YAW * self._u(0.7, 1.4, m, 1)
         self.D_rp[m] = self._u(0.0, 8.0, m, 3.0)
+        self.k_flap[m] = K_FLAP * self._u(0.6, 1.5, m, 1)
         self.D_y[m] = self._u(0.5, 6.0, m, 2.0)
         # off-centre weight / bent arms: small constant tilt push; motor-to-motor strength (FR+RL vs FL+RR seen)
         self.bias_p[m] = self._u(-3, 3, m, 0)
@@ -78,6 +82,14 @@ class Sim3D(sim.Sim):
         self.duty_prev[m] = d0[:, None]
         self.rot_noise[m] = 0
         self.xy_left[m] = self.rng.uniform(0.5, 2.0, k)
+        # measured values before the first step
+        if not hasattr(self, "vz_est_n"):
+            self.vz_est_n, self.vmeas = np.zeros(self.n), np.zeros(self.n)
+        self.vz_est_n[m] = self.vz_est[m]
+        self.vmeas[m] = self.v_oc[m]
+        self.p_m[m] = self.q_m[m] = self.r_m[m] = 0
+        self.roll_m[m] = self.pitch_m[m] = 0
+        self.yaw_m[m] = self.yaw[m]
 
     def pilot(self):
         """Up/down as sim.Sim, plus roll/pitch sticks and the turn button: held for a while, then released."""
@@ -113,6 +125,11 @@ class Sim3D(sim.Sim):
             pd = self.A_r * scale * (fl + rl - fr - rr) * 4 - self.D_rp * self.p + self.bias_p + self.rot_noise[:, 0]
             qd = self.A_p * scale * (fr + fl - rr - rl) * 4 - self.D_rp * self.q + self.bias_q + self.rot_noise[:, 1]
             rd = self.A_y * scale * (fr + rl - fl - rr) * 4 - self.D_y * self.r + self.bias_r + self.rot_noise[:, 2]
+            # moving sideways: the props' airflow pushes the drone back toward level (rotor drag / blade flapping)
+            self.u += (-G * np.sin(self.pitch) - H_DRAG * self.u) * h   # forward speed (nose down = forward)
+            self.v += (G * np.sin(self.roll) - H_DRAG * self.v) * h     # rightward speed (right side down = right)
+            pd = pd - self.k_flap * self.v
+            qd = qd + self.k_flap * self.u
             if self.hits:
                 kick = (self.hit_left > 0)[:, None] * self.hit_acc[:, None] * np.array([6.0, 6.0, 1.0])
                 pd, qd, rd = pd + kick[:, 0], qd + kick[:, 1], rd + kick[:, 2]
@@ -131,11 +148,12 @@ class Sim3D(sim.Sim):
         # sensors
         k = self.noise_k
         a = 1 / self.loop_hz / 0.003
-        self.p_m += (self.p + self.rng.normal(0, np.radians(0.5), self.n) * k - self.p_m) * min(a, 1)
-        self.q_m += (self.q + self.rng.normal(0, np.radians(0.5), self.n) * k - self.q_m) * min(a, 1)
-        self.r_m += (self.r + self.rng.normal(0, np.radians(0.5), self.n) * k - self.r_m) * min(a, 1)
-        self.roll_m = self.roll + self.rng.normal(0, np.radians(0.2), self.n) * k
-        self.pitch_m = self.pitch + self.rng.normal(0, np.radians(0.2), self.n) * k
+        self.p_m += (self.p + self.rng.normal(0, GYRO_NOISE, self.n) * k - self.p_m) * min(a, 1)
+        self.q_m += (self.q + self.rng.normal(0, GYRO_NOISE, self.n) * k - self.q_m) * min(a, 1)
+        self.r_m += (self.r + self.rng.normal(0, GYRO_NOISE, self.n) * k - self.r_m) * min(a, 1)
+        # off_r/off_p: level calibration error (set by the training curriculum; 0 by default)
+        self.roll_m = self.roll + self.off_r + self.rng.normal(0, np.radians(0.2), self.n) * k
+        self.pitch_m = self.pitch + self.off_p + self.rng.normal(0, np.radians(0.2), self.n) * k
         self.yaw_m = self.yaw
         self.vmeas = v + self.rng.normal(0, 0.01, self.n)
         crashed |= np.arccos(np.clip(np.cos(self.roll) * np.cos(self.pitch), -1, 1)) > TILT_CRASH

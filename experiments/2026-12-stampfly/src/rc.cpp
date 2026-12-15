@@ -105,7 +105,10 @@ static void handle_command(const std::string &cmd) {
         y = constrain(y, -1.0f, 1.0f);
         z = constrain(z, -1.0f, 1.0f);
         r = constrain(r, -1.0f, 1.0f);
-        if (Mode != FLIGHT_MODE) x = y = z = r = 0;  // sticks only act while flying
+        // Sticks act while flying. While landing, tilt and turn still steer (v4 flight 7 drifted into a wall during an
+        // auto land with the sticks ignored); up/down does not, the landing owns the descent.
+        if (Mode != FLIGHT_MODE && Mode != AUTO_LANDING_MODE) x = y = z = r = 0;
+        if (Mode == AUTO_LANDING_MODE) z = 0;
         Stick_input[0] = x;
         Stick_input[1] = y;
         Stick_input[2] = z;

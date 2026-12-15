@@ -22,6 +22,7 @@
 #include "rc.hpp"
 #include "sensor.hpp"
 #include "baro.hpp"
+#include "nn_pilot.hpp"
 
 #define SAMPLE_DIVIDER 16     // 400 Hz / 16 = 25 Hz: about 60 s fits in RAM (longer flights keep the last 60 s)
 #define SAMPLE_HZ      (400 / SAMPLE_DIVIDER)
@@ -32,13 +33,14 @@
 #define HEAP_RESERVE   (80 * 1024)  // left for WiFi and BLE
 #define SECTOR         4096
 #define BB_MAGIC       0x42424653u  // "SFBB"
-#define BB_VERSION     4  // 2: + below_cm, sr (34 bytes). 3: + accel, barometer, raw ToF mm (48). 4: + height NN (52)
+#define BB_VERSION     5  // 2: + below_cm, sr (34 bytes). 3: + accel, barometer, raw ToF mm (48). 4: + height NN (52).
+                          // 5: pilot network (4 outputs) + slowest loop (56)
 
 // Keep in sync with tools/pull_blackbox.py
 struct __attribute__((packed)) Sample {
     uint32_t t_ms;
     uint8_t mode;
-    uint8_t flags;                  // bit0: phone link ok, bit1: under-voltage
+    uint8_t flags;                  // bit0: phone link ok, bit1: under-voltage, bit2: pilot network self-test ok
     int16_t roll, pitch, yaw;       // deg * 100
     int16_t p, q, r;                // body rates, deg/s * 10
     int16_t alt_mm, ref_mm;         // altitude estimate and target
@@ -52,11 +54,11 @@ struct __attribute__((packed)) Sample {
     uint16_t baro;                  // pressure: (Pa - 80000) * 2, 0 = no barometer
     int16_t baro_c;                 // barometer temperature, deg C * 100
     uint16_t below_mm, front_mm;    // raw ToF readings, mm (0 = no reading)
-    int8_t nn_a;                    // reserved for the network in shadow mode (0 until it exists)
-    uint8_t nn_ok;                  // its self-test
+    int8_t nn[4];                   // pilot network (shadow) outputs * 100: thrust, roll, pitch, yaw push
     uint16_t nn_us;                 // its forward pass time, microseconds
+    uint16_t loop_max_us;           // slowest loop body since the previous sample (> 2500: a lost timer tick)
 };
-static_assert(sizeof(Sample) == 52, "sample must stay 52 bytes");
+static_assert(sizeof(Sample) == 56, "sample must stay 56 bytes");
 
 struct __attribute__((packed)) Header {
     uint32_t magic;
@@ -159,7 +161,7 @@ void blackbox_sample(void) {
     Sample &s = Ring[Head % Ring_cap];
     s.t_ms    = millis();
     s.mode    = Mode;
-    s.flags   = (rc_isconnected() ? 1 : 0) | (Under_voltage_flag ? 2 : 0);
+    s.flags   = (rc_isconnected() ? 1 : 0) | (Under_voltage_flag ? 2 : 0) | (Nn_ok ? 4 : 0);
     s.roll    = clamp16(Roll_angle * RAD_TO_DEG * 100.0f);
     s.pitch   = clamp16(Pitch_angle * RAD_TO_DEG * 100.0f);
     s.yaw     = clamp16(Yaw_angle * RAD_TO_DEG * 100.0f);
@@ -186,7 +188,10 @@ void blackbox_sample(void) {
     s.baro_c   = clamp16(Baro_c * 100.0f);
     s.below_mm = (uint16_t)constrain((int)RawRange, 0, 65535);
     s.front_mm = (uint16_t)constrain((int)RawRangeFront, 0, 65535);
-    s.nn_a = s.nn_ok = s.nn_us = 0;  // reserved for the full network's shadow output (not built yet)
+    for (int k = 0; k < 4; k++) s.nn[k] = (int8_t)constrain(Nn_out[k] * 100.0f, -100.0f, 100.0f);
+    s.nn_us       = Nn_us;
+    s.loop_max_us = Loop_max_us;
+    Loop_max_us   = 0;
     Head = Head + 1;
 }
 

@@ -48,6 +48,7 @@
 #include "mission.hpp"
 #include "ota.hpp"
 #include "blackbox.hpp"
+#include "nn_pilot.hpp"
 
 // モータPWM出力Pinのアサイン
 // Motor PWM Pin
@@ -132,6 +133,7 @@ const float Duty_bias_down = 1.578f;  // Auto landing  parameter Itolab 1.578 M5
 volatile float Elapsed_time     = 0.0f;
 volatile float Old_Elapsed_time = 0.0f;
 volatile float Interval_time    = 0.0f;
+volatile uint16_t Loop_max_us   = 0;  // black box: slowest loop body since its last sample
 volatile uint32_t S_time = 0, E_time = 0, D_time = 0, Dt_time = 0;
 
 // Counter
@@ -290,6 +292,9 @@ void init_copter(void) {
     // Flight recorder, after BLE and WiFi have taken their memory
     blackbox_init();
 
+    // Pilot network, shadow mode (only recorded, never drives the motors)
+    nn_pilot_init();
+
     // 割り込み設定
     // Initialize intrupt
     timer = timerBegin(0, 80, true);
@@ -430,8 +435,14 @@ void loop_400Hz(void) {
     // telemetry_fast();
     // telemetry();
 
+    // Pilot network in shadow mode: after the PID chain has set this loop's references
+    nn_pilot_update();
+
     uint32_t ce_time = micros();
     Dt_time          = ce_time - cs_time;
+    // Slowest loop body since the black box last sampled (over 2500 us = a lost timer tick)
+    const uint32_t body = ce_time - E_time;
+    if (body > Loop_max_us) Loop_max_us = body > 65535 ? 65535 : body;
     OldMode          = Mode;  // Memory now mode
     // End of Loop_400Hz function
 }
@@ -885,7 +896,7 @@ uint8_t auto_landing(void) {
     if (Yaw_angle_command < -1.0f) Yaw_angle_command = -1.0f;
     if (Yaw_angle_command > 1.0f) Yaw_angle_command = 1.0f;
     // Yaw control
-    Yaw_rate_reference = 2.0f * PI * (Yaw_angle_command - Rudder_center);
+    Yaw_rate_reference = YAW_TURN_RATE * (Yaw_angle_command - Rudder_center);  // as in flight (stock: 360 deg/s)
 
     if (Control_mode == RATECONTROL) {
         Roll_rate_reference  = get_rate_ref(Stick[AILERON]);

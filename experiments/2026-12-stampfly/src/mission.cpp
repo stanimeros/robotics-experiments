@@ -228,14 +228,16 @@ void mission_update(void) {
     }
     calibration_update();
 
-    // Sticks only steer while flying with a live link; landing and parking always see them centred
-    if (Mode != FLIGHT_MODE || !rc_isconnected()) center_sticks();
+    // Sticks steer while flying or landing with a live link (landing: tilt and turn only); otherwise centred
+    const bool steering = (Mode == FLIGHT_MODE || Mode == AUTO_LANDING_MODE) && rc_isconnected();
+    if (!steering) center_sticks();
+    if (Mode == AUTO_LANDING_MODE) Stick[THROTTLE] = 0;
     if (Mode == FLIGHT_MODE && Alt_ref > ALT_REF_CAP) Alt_ref = ALT_REF_CAP;
 
     // Obstacle stop (front only)
     static bool blocked = false;
     int16_t front       = Front_mm;
-    bool near           = Mode == FLIGHT_MODE && front < (blocked ? FRONT_CLEAR_MM : FRONT_STOP_MM);
+    bool near = (Mode == FLIGHT_MODE || Mode == AUTO_LANDING_MODE) && front < (blocked ? FRONT_CLEAR_MM : FRONT_STOP_MM);
     if (near) {
         if (STICK_PITCH_SIGN * Stick[ELEVATOR] > 0) Stick[ELEVATOR] = 0;  // no forward
         if (front < FRONT_BACKOFF_MM) Stick[ELEVATOR] = -STICK_PITCH_SIGN * BACKOFF_STICK;
@@ -244,7 +246,7 @@ void mission_update(void) {
         blocked = near;
         if (near)
             link_log('W', "obstacle ahead %.2f m: forward blocked", front / 1000.0f);
-        else if (Mode == FLIGHT_MODE)
+        else if (Mode == FLIGHT_MODE || Mode == AUTO_LANDING_MODE)
             link_log('I', "path ahead clear");
     }
 
