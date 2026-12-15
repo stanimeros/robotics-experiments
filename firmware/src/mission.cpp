@@ -31,7 +31,7 @@
 // landing then saw 'touched down' and cut the motors at height). The barometer is independent of the ToF.
 #define TOF_FRESH_MS       200   // takeoff needs a bottom ToF reading this recent
 #define TOF_STALE_MS       300   // in flight, no reading for this long -> land (not trusting the ToF's touchdown)
-#define BARO_CEILING_M     2.0f  // barometer says this far above the takeoff point -> land
+#define BARO_CEILING_M     2.5f  // barometer says this far above the takeoff point -> land (see baro_climb_m)
 #define TOUCHDOWN_M        0.12f  // pilot going down and this close to whatever is below -> land on it
 #define TOUCHDOWN_LOOPS    100    // for 0.25 s
 #define FRONT_STOP_MM      400
@@ -79,9 +79,33 @@ static float tilt_deg(void) {
 // Pilot is holding down and it is about to touch the floor, a bed or a table
 bool tof_fresh(uint32_t max_ms) { return millis() - Tof_last_ms < max_ms; }
 
-static float Baro_takeoff_pa = 0.0f;
-static float baro_climb_m(void) {  // height above the takeoff point from the barometer alone (0 if unknown)
-    return (Baro_takeoff_pa > 0.0f && Baro_pa > 0.0f) ? (Baro_takeoff_pa - Baro_pa) * 0.085f : 0.0f;
+// Barometer height, a backup for a ToF that reads but lies. The props lower the pressure at the sensor: it reads
+// 0.4-0.9 m high once they spin, before leaving the floor (fw 0.6.2 landed itself at a real 1.08 m with a ceiling
+// zeroed on the floor). So it is re-zeroed at liftoff (first ToF >= 0.3 m) to match the ToF, then only drift is
+// left: up to 2.14 m read on 23 logged flights that never went above 1.5 m. Before liftoff the floor zero stays.
+static float Baro_ref_pa    = 0.0f;   // pressure at the reference point
+static float Baro_ref_m     = 0.0f;   // height of the reference point (0 = floor, ToF height at liftoff)
+static float Baro_smooth_pa = 0.0f;   // ~0.4 s average (single samples jump 0.1-0.2 m)
+static bool  Baro_lifted    = false;
+
+static void baro_reset(void) {
+    Baro_ref_pa = Baro_smooth_pa = Baro_pa;
+    Baro_ref_m  = 0.0f;
+    Baro_lifted = false;
+}
+
+static float baro_climb_m(void) {  // height above the takeoff point from the barometer (0 if unknown)
+    static uint32_t last_ms = 0;
+    const uint32_t now = millis();
+    if (Baro_ref_pa <= 0.0f || Baro_pa <= 0.0f) return 0.0f;
+    Baro_smooth_pa += fminf((now - last_ms) / 400.0f, 1.0f) * (Baro_pa - Baro_smooth_pa);
+    last_ms = now;
+    if (!Baro_lifted && Clearance >= 0.3f && tof_fresh(TOF_STALE_MS)) {
+        Baro_ref_pa = Baro_smooth_pa;
+        Baro_ref_m  = Clearance;
+        Baro_lifted = true;
+    }
+    return Baro_ref_m + (Baro_ref_pa - Baro_smooth_pa) * 0.085f;
 }
 
 static bool touchdown(void) {
@@ -135,7 +159,7 @@ static void start_flight(void) {
     for (int i = 0; i < 20; i++) ahrs_reset();
     Stick[AILERON] = Stick[ELEVATOR] = Stick[THROTTLE] = Stick[RUDDER] = 0;
     Manual          = false;
-    Baro_takeoff_pa = Baro_pa;
+    baro_reset();
     Mode            = FLIGHT_MODE;
     Alt_ref         = P_alt;
     Flight_start_ms = millis();
@@ -221,7 +245,7 @@ void mission_update(void) {
         else if (!tof_fresh(TOF_STALE_MS))
             land("height sensor silent");
         else if (baro_climb_m() > BARO_CEILING_M)
-            land("barometer: over 2 m above takeoff");
+            land("barometer: over 2.5 m above takeoff");
         else if (touchdown())
             land("touched down");
         else if (Under_voltage_flag >= UNDER_VOLTAGE_COUNT)

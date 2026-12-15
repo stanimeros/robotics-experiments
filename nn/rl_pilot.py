@@ -10,6 +10,7 @@ Training, in sim3d.py (calibrated on the black box):
      calibration error, stronger air, hits
 
     .venv/bin/python rl_pilot.py train [--steps 1.2e7]   # -> out/pilot_policy.zip
+    .venv/bin/python rl_pilot.py train --resume out/pilot_policy_h4.zip --steps 1e7   # more PPO at full difficulty
     .venv/bin/python rl_pilot.py compare                  # network vs firmware PID, scenario by scenario
     .venv/bin/python rl_pilot.py bc                       # warm start only (copies the PID) -> out/pilot_bc.zip
     .venv/bin/python rl_pilot.py export [--policy FILE]   # -> ../firmware/src/nn_pilot_weights.h
@@ -39,6 +40,7 @@ TILT_I_TAU = 1.0       # s, tilt error integrals (off-centre weight, calibration
 HIST = int(__import__("os").environ.get("PILOT_HIST", 1))  # how many of its own past outputs the network sees
 N_OBS, N_ACT = 18 + 4 * HIST, 4
 YAW_I_TAU = 1.0        # s, heading error integral
+WOBBLE_W = float(__import__("os").environ.get("PILOT_WOBBLE_W", 1.0))  # wobble cost weight (h4 at 1: 27 deg/s vs PID 18)
 
 
 def wrap(a):
@@ -204,7 +206,7 @@ class PilotEnv(VecEnv):
         cost = ((np.abs(er) + np.abs(ep)) / 0.1                  # tilt follows the stick (6 deg total ~ 1)
                 + np.minimum(yaw_err, 3)                         # turn rate / heading hold
                 + 1.5 * (np.abs(e) / 0.15 + np.abs(s.vz - vz_cmd) / 0.3)  # height
-                + (np.abs(s.p) + np.abs(s.q)) / 1.75             # no wobble: 100 deg/s ~ 1 (round 2 rocked at 40-60 deg/s)
+                + WOBBLE_W * (np.abs(s.p) + np.abs(s.q)) / 1.75  # no wobble: 100 deg/s ~ 1 (round 2 rocked at 40-60 deg/s)
                 + 1.0 * da                                       # smooth motors
                 + 0.05 * (a ** 2).sum(1))
         rew = np.exp(-0.5 * cost) - 50 * crashed
@@ -251,6 +253,34 @@ class Curriculum(BaseCallback):
 
     def _on_step(self):
         self.training_env.difficulty = min(1.0, self.num_timesteps / (0.6 * self.total))
+        return True
+
+
+class KeepBest(BaseCallback):
+    """Every `every` steps: fly the hardest scenarios in the sim and save the network if it is the best so far.
+    PPO can get worse with more training (h4L collapsed after 8M steps), so the end of a run is not the result."""
+
+    def __init__(self, every, path):
+        super().__init__()
+        self.every, self.path, self.next, self.best = every, path, every, None
+
+    def _on_step(self):
+        if self.num_timesteps < self.next:
+            return True
+        self.next += self.every
+        p = self.model.policy
+        layers = [m for m in p.mlp_extractor.policy_net if hasattr(m, "weight")] + [p.action_net]
+        w = [(l.weight.detach().cpu().numpy(), l.bias.detach().cpu().numpy()) for l in layers]
+        r = [run("nn", w=w, **SCENARIOS[k]) for k in ("+ weak motor / sag / calibration / air", "+ hits")]
+        crashes = sum(x["crashes"] for x in r)
+        score = crashes + sum(x["tilt"] + x["height"] / 2 + x["wobble"] / 5 for x in r)  # lower is better
+        best = self.best is None or score < self.best
+        print(f"eval {self.num_timesteps / 1e6:.1f}M: crashes {crashes}/256, tilt {r[0]['tilt']:.2f}/{r[1]['tilt']:.2f} deg, "
+              f"height {r[0]['height']:.1f}/{r[1]['height']:.1f} cm, wobble {r[0]['wobble']:.0f}/{r[1]['wobble']:.0f} deg/s, "
+              f"follow {100 * r[1]['follow']:.0f}%, score {score:.1f}{'  <- best, saved' if best else ''}", flush=True)
+        if best:
+            self.best = score
+            self.model.save(self.path)
         return True
 
 
@@ -310,14 +340,26 @@ def bc():
     print("saved", BC_POLICY)
 
 
-def train(steps):
+def train(steps, resume=None):
+    """Fresh: warm start + curriculum. Resume: continue a saved network at full difficulty, smaller steps.
+    Either way POLICY ends up as the best network seen by KeepBest, not the last one."""
+    from stable_baselines3 import PPO
+
     OUT.mkdir(exist_ok=True)
     env = PilotEnv(64)
-    model = new_model(env)
-    warm_start(model, env)
-    model.learn(int(steps), callback=Curriculum(steps))
-    model.save(POLICY)
-    print("saved", POLICY)
+    if resume:
+        model = PPO.load(resume, env=env, device="cpu", learning_rate=1e-4)
+        env.difficulty = 1.0  # the curriculum is done; hits come on with it
+        kb = KeepBest(2_000_000, POLICY)
+        kb.model, kb.num_timesteps, kb.next = model, 0, 0
+        kb._on_step()  # baseline: the resumed network is saved first and must be beaten to be replaced
+        callbacks = [kb]
+    else:
+        model = new_model(env)
+        warm_start(model, env)
+        callbacks = [Curriculum(steps), KeepBest(2_000_000, POLICY)]
+    model.learn(int(steps), callback=callbacks)
+    print("best saved as", POLICY)
 
 
 def mlp_weights(path=None):
@@ -344,7 +386,7 @@ SCENARIOS = {
 }
 
 
-def run(ctl, n=128, seed=7, randomize=True, d=0.0, hits=False, seconds=EPISODE_S):
+def run(ctl, n=128, seed=7, randomize=True, d=0.0, hits=False, seconds=EPISODE_S, w=None):
     s = S.Sim3D(n, seed, randomize=randomize, hits=hits)
     m = np.ones(n, bool)
     apply_issues(s, m, d, np.random.default_rng(seed))
@@ -353,7 +395,8 @@ def run(ctl, n=128, seed=7, randomize=True, d=0.0, hits=False, seconds=EPISODE_S
     pid.reset(m, s)
     c = Pilot(n, PERIOD / S.LOOP_HZ)
     c.reset(m, s)
-    w = mlp_weights() if ctl == "nn" else None
+    if ctl == "nn" and w is None:
+        w = mlp_weights()
     crashed = np.zeros(n, bool)
     tilt, head, hgt, refs, angs, wob = [], [], [], [], [], []
     target = None
@@ -377,7 +420,9 @@ def run(ctl, n=128, seed=7, randomize=True, d=0.0, hits=False, seconds=EPISODE_S
             angs.append(np.where(np.r_[crashed, crashed], np.nan, np.r_[s.roll, s.pitch]))
             head.append(np.where(crashed | (s.stick_r != 0), np.nan, np.degrees(np.abs(c._e[2]))))
             hgt.append(np.where(crashed, np.nan, 100 * np.abs(c._e[3])))
-            wob.append(np.where(crashed, np.nan, np.degrees(np.hypot(s.p, s.q))))
+            # wobble: roll/pitch rotation while the sticks are centred (asked-for tilting is not wobble)
+            still = (s.stick_x == 0) & (s.stick_y == 0) & (s.stick_r == 0)
+            wob.append(np.where(crashed | ~still, np.nan, np.degrees(np.hypot(s.p, s.q))))
     rms = lambda x: np.sqrt(np.nanmean(np.square(np.array(x))))
     rf, an = np.array(refs).ravel(), np.array(angs).ravel()
     ok = np.isfinite(rf) & np.isfinite(an) & (np.abs(rf) > np.radians(2))  # while the stick asks for some tilt
@@ -420,9 +465,10 @@ if __name__ == "__main__":
     ap.add_argument("cmd", choices=["train", "bc", "compare", "export"])
     ap.add_argument("--steps", type=float, default=1.2e7)
     ap.add_argument("--policy", default=None)
+    ap.add_argument("--resume", default=None, help="saved network to continue training")
     a = ap.parse_args()
     if a.cmd == "train":
-        train(a.steps)
+        train(a.steps, a.resume)
     elif a.cmd == "bc":
         bc()
     elif a.cmd == "export":
