@@ -19,6 +19,8 @@ volatile uint16_t Nn_us  = 0;
 volatile uint8_t Nn_ok   = 0;
 
 static float Integ = 0.0f, A_prev = 0.0f;
+static bool Was_pressing = false, Braking = false;
+static float Brake_t = 0.0f;
 
 static float forward(const float *x) {
     static float h1[NN_H_HID], h2[NN_H_HID];
@@ -50,6 +52,7 @@ void nn_height_update(void) {
     static uint8_t div = 0;
     if (Mode != FLIGHT_MODE) {
         Integ = A_prev = Nn_action = 0.0f;
+        Was_pressing = Braking = false;
         div                        = 0;
         return;
     }
@@ -64,7 +67,15 @@ void nn_height_update(void) {
     // Floor rule, as for the PID: closer than CLEARANCE_MIN_M and not held down -> climb back
     const bool low = Clearance < CLEARANCE_MIN_M && z > -0.2f;
     if (low && vz_cmd < NN_LIMIT_SINK) vz_cmd = NN_LIMIT_SINK;
-    const bool following = pressing || low;
+    // Braking after a release, like the PID's button logic (rl_height.Brake): the target follows until stopped or 1 s
+    Brake_t += NN_DT;
+    if (Was_pressing && !pressing) {
+        Braking = true;
+        Brake_t = 0.0f;
+    }
+    if (pressing || fabsf(Alt_velocity) < 0.05f || Brake_t > 1.0f) Braking = false;
+    Was_pressing         = pressing;
+    const bool following = pressing || Braking || low;
     // Same target as the PID: Alt_ref follows the drone while the button is held and covers the takeoff hop and limits
     const float e = Alt_ref - Altitude2;
     // While following, e is ~0, so the integral also collects the climb-speed error

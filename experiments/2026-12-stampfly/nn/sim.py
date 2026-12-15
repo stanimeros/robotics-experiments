@@ -23,6 +23,7 @@ G = 9.81
 DT = 1 / 400
 BATTERY_VOLTAGE = 3.7     # firmware constant
 PILOT_VZ = 0.4            # m/s at full button (PILOT_VZ_MPS)
+HIT_EVERY = 6.0          # s, mean time between hits (kicks / brief thrust loss), randomised drones only
 AIR_SD, AIR_TAU = 0.25, 1.0  # m/s^2, s: wandering vertical air, fitted by sim_on_log.py --fit (real hold 7.1 cm)
 Z_MIN, Z_MAX = 0.35, 1.2  # the pilot does not press down below / up above (firmware: ALT_REF_CAP)
 
@@ -52,10 +53,11 @@ class PID:
 
 
 class Sim:
-    def __init__(self, n, seed=0, randomize=True, harsh=False):
+    def __init__(self, n, seed=0, randomize=True, harsh=False, hits=None):
         self.n = n
         self.rng = np.random.default_rng(seed)
         self.randomize = randomize
+        self.hits = randomize if hits is None else hits
         self.harsh = harsh  # worst-case sensors: 30 Hz height, 3x noise, slow climb speed estimate
         self.reset(np.ones(n, bool))
 
@@ -65,7 +67,7 @@ class Sim:
     def reset(self, m):
         if not hasattr(self, "z"):
             for k in ("z vz ue tilt tilt_tgt air air_sd air_tau z_ref stick stick_left v_oc u_h ex tau drag "
-                      "r_bat t z_est vz_est zn noise_k vz_tau tof_per").split():
+                      "r_bat t z_est vz_est zn noise_k vz_tau tof_per hit_next hit_acc hit_left").split():
                 setattr(self, k, np.zeros(self.n))
         k = m.sum()
         self.z[m] = self.rng.uniform(0.4, 1.0, k)
@@ -88,6 +90,8 @@ class Sim:
         self.z_est[m] = self.z[m]
         self.vz_est[m] = 0
         self.zn[m] = 0
+        self.hit_next[m] = self.rng.exponential(HIT_EVERY, k)
+        self.hit_left[m] = 0
         # sensors: randomised in training so the network does not lean on a clean signal
         if self.harsh:
             self.noise_k[m], self.vz_tau[m], self.tof_per[m] = 3, 0.08, 13
@@ -130,6 +134,19 @@ class Sim:
         a = G * (np.maximum(self.ue / u_h, 0) ** self.ex * np.cos(self.tilt) - 1) - self.drag * self.vz
         self.air += (-self.air * DT + self.air_sd * np.sqrt(2 * self.air_tau * DT) * self.rng.normal(0, 1, self.n)) / self.air_tau
         a += self.air + self.rng.normal(0, 0.5, self.n)  # + fast turbulence
+        if self.hits:
+            # hits: a kick up or down (bumping something, ~50 ms) or a brief thrust loss (prop clipping, ~150 ms)
+            self.hit_next -= DT
+            new = self.hit_next <= 0
+            if new.any():
+                k = new.sum()
+                kick = self.rng.random(k) < 0.6
+                self.hit_acc[new] = np.where(kick, self.rng.choice([-1, 1], k) * self.rng.uniform(3, 12, k),
+                                             -self.rng.uniform(2, 5, k))
+                self.hit_left[new] = np.where(kick, 0.05, 0.15)
+                self.hit_next[new] = self.rng.exponential(HIT_EVERY, k)
+            a += np.where(self.hit_left > 0, self.hit_acc, 0.0)
+            self.hit_left -= DT
         self.vz += a * DT
         self.z += self.vz * DT
         self.t += DT

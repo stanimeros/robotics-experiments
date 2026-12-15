@@ -6,10 +6,14 @@
 // ground: writing flash stalls both CPU cores, which the flight loop must never see. Takeoff is
 // refused while a save runs. Old flights are overwritten when the partition is full.
 //
+// Fast tilt burst: one per flight, 2 s at 200 Hz of rates, angles, motors and sticks, starting 0.3 s before
+// the first roll/pitch/yaw stick move (after 3 s in the air). For fitting the tilt dynamics, which happen
+// in 10-30 ms and fall between the 25 Hz samples. Stored after the events; the header says how many.
+//
 // Download over WiFi while parked (needs src/secrets.h), from the Mac:
 //   python3 tools/pull_blackbox.py
 //   GET http://stampfly.local/            -> {"fw":..., "flights":[{"seq":3,"samples":...,"events":...,"bytes":...}]}
-//   GET http://stampfly.local/flight?seq=3 -> raw record: header, samples, events (format below)
+//   GET http://stampfly.local/flight?seq=3 -> raw record: header, samples, events, fast burst (format below)
 #include "blackbox.hpp"
 #include <Arduino.h>
 #include <esp_heap_caps.h>
@@ -60,7 +64,9 @@ struct __attribute__((packed)) Header {
     uint16_t version, sample_size, rate_hz, flags;  // flags bit0: start of flight was cut (ring too small)
     uint32_t seq, n_samples, events_len, t0_ms;
     char fw[16];
-    uint8_t reserved[20];
+    uint16_t fast_size, fast_rate;  // fast tilt burst: sample size, Hz (0 in records without one)
+    uint32_t fast_n, fast_t0_ms;    // samples, millis() of the first one
+    uint8_t reserved[8];
 };
 static_assert(sizeof(Header) == 64, "header must stay 64 bytes");
 
@@ -69,6 +75,25 @@ static Sample *Ring       = nullptr;
 static uint32_t Ring_cap  = 0;           // samples
 static volatile uint32_t Head = 0;       // samples written since boot
 static volatile bool Paused   = false;   // no recording while the ring is being saved
+
+// Fast tilt burst (see top). Keep in sync with tools/pull_blackbox.py
+#define FAST_DIV 2                    // 400 Hz / 2 = 200 Hz
+#define FAST_HZ  (400 / FAST_DIV)
+#define FAST_N   400                  // 2 s
+#define FAST_PRE 60                   // 0.3 s before the stick move
+struct __attribute__((packed)) Fast {
+    int16_t p, q, r;                  // body rates, deg/s * 10
+    int16_t roll, pitch;              // deg * 100
+    uint8_t m_fr, m_fl, m_rr, m_rl;   // motor duty * 255
+    int8_t sx, sy, sr;                // sticks * 100: roll, pitch, yaw
+    uint8_t mode;
+};
+static_assert(sizeof(Fast) == 18, "fast sample must stay 18 bytes");
+static Fast *Fast_buf = nullptr;
+static volatile uint32_t Fast_head = 0;               // samples written since the flight started
+static volatile uint32_t Fast_end  = UINT32_MAX;      // burst complete when Fast_head reaches this
+static volatile uint32_t Fast_t0   = 0;               // millis() of the burst's first sample
+static volatile bool Fast_armed    = false;
 
 static char Events[EVENT_BYTES];
 static uint32_t Ev_head = 0;             // bytes written since boot
@@ -87,7 +112,39 @@ static bool flying(void) {
     return m == FLIGHT_MODE || m == AUTO_LANDING_MODE || m == FLIP_MODE;
 }
 
+static void fast_sample(void) {
+    static uint8_t div    = 0;
+    static uint16_t ticks = 0;  // fast samples since takeoff
+    if (!Fast_buf || Paused || ++div < FAST_DIV) return;
+    div   = 0;
+    ticks = Mode == FLIGHT_MODE ? (ticks < 65535 ? ticks + 1 : ticks) : 0;
+    if (!Fast_armed && Fast_end == UINT32_MAX) return;  // not armed for this flight
+    if (Fast_head >= Fast_end) return;                   // burst done: keep it
+    Fast &f = Fast_buf[Fast_head % FAST_N];
+    f.p     = clamp16(Roll_rate * RAD_TO_DEG * 10.0f);
+    f.q     = clamp16(Pitch_rate * RAD_TO_DEG * 10.0f);
+    f.r     = clamp16(Yaw_rate * RAD_TO_DEG * 10.0f);
+    f.roll  = clamp16(Roll_angle * RAD_TO_DEG * 100.0f);
+    f.pitch = clamp16(Pitch_angle * RAD_TO_DEG * 100.0f);
+    f.m_fr  = duty8(FrontRight_motor_duty);
+    f.m_fl  = duty8(FrontLeft_motor_duty);
+    f.m_rr  = duty8(RearRight_motor_duty);
+    f.m_rl  = duty8(RearLeft_motor_duty);
+    f.sx    = stick8(Stick_input[0]);
+    f.sy    = stick8(Stick_input[1]);
+    f.sr    = stick8(Stick[RUDDER]);
+    f.mode  = Mode;
+    Fast_head = Fast_head + 1;
+    if (Fast_armed && Mode == FLIGHT_MODE && ticks > 3 * FAST_HZ && Fast_head >= FAST_PRE &&
+        (fabsf(Stick_input[0]) >= 0.3f || fabsf(Stick_input[1]) >= 0.3f || fabsf(Stick[RUDDER]) >= 0.3f)) {
+        Fast_armed = false;
+        Fast_end   = Fast_head + (FAST_N - FAST_PRE);
+    }
+    if (Fast_head == Fast_end) Fast_t0 = millis() - (FAST_N - 1) * 1000 / FAST_HZ;
+}
+
 void blackbox_sample(void) {
+    fast_sample();
     static uint8_t div = 0;
     if (++div < SAMPLE_DIVIDER) return;
     div = 0;
@@ -152,7 +209,7 @@ static bool read_header(uint32_t off, Header &h) {
 }
 
 static uint32_t record_bytes(const Header &h) {
-    return sizeof(Header) + h.n_samples * sizeof(Sample) + h.events_len;
+    return sizeof(Header) + h.n_samples * sizeof(Sample) + h.events_len + h.fast_n * h.fast_size;
 }
 
 // Calls fn(offset, header) for every saved flight
@@ -193,6 +250,13 @@ static void save_flight(uint32_t start, uint32_t end, uint32_t ev_start, uint32_
     h.events_len = ev_end - ev_start;
     h.t0_ms   = Ring[start % Ring_cap].t_ms;
     strncpy(h.fw, FW_VERSION, sizeof(h.fw) - 1);
+    const bool fast = Fast_buf && Fast_end != UINT32_MAX && Fast_head >= Fast_end;
+    if (fast) {
+        h.fast_size  = sizeof(Fast);
+        h.fast_rate  = FAST_HZ;
+        h.fast_n     = FAST_N;
+        h.fast_t0_ms = Fast_t0;
+    }
 
     uint32_t len = round_up(record_bytes(h));
     if (len > Part->size) return;
@@ -205,6 +269,8 @@ static void save_flight(uint32_t start, uint32_t end, uint32_t ev_start, uint32_
               write_ring(w, (const uint8_t *)Ring, Ring_cap * sizeof(Sample), start * sizeof(Sample),
                          h.n_samples * sizeof(Sample)) &&
               write_ring(w, (const uint8_t *)Events, EVENT_BYTES, ev_start, h.events_len) &&
+              (!fast || write_ring(w, (const uint8_t *)Fast_buf, FAST_N * sizeof(Fast),
+                                   (Fast_end - FAST_N) * sizeof(Fast), FAST_N * sizeof(Fast))) &&
               esp_partition_write(Part, off, &h, sizeof(h)) == ESP_OK;
     if (!ok) {
         link_log('E', "black box: flash write failed");
@@ -212,8 +278,9 @@ static void save_flight(uint32_t start, uint32_t end, uint32_t ev_start, uint32_
     }
     Next_off = off + len;
     Next_seq++;
-    link_log('I', "black box: flight %lu saved (%.0f s, %lu KB, %lu ms)", (unsigned long)h.seq,
-             h.n_samples / (float)SAMPLE_HZ, (unsigned long)(len / 1024), (unsigned long)(millis() - t));
+    link_log('I', "black box: flight %lu saved (%.0f s, %lu KB, %lu ms%s)", (unsigned long)h.seq,
+             h.n_samples / (float)SAMPLE_HZ, (unsigned long)(len / 1024), (unsigned long)(millis() - t),
+             fast ? ", with fast tilt burst" : "");
 }
 
 // ---------------------------------------------------------------------------
@@ -298,6 +365,9 @@ static void task_blackbox(void *) {
             ev_start = Ev_head > EVENT_BYTES ? Ev_head - EVENT_BYTES : 0;
             cut      = false;
             state    = FLYING;
+            Fast_end   = UINT32_MAX;  // new flight: new burst
+            Fast_head  = 0;
+            Fast_armed = true;
         } else if (state == FLYING && !f) {
             tail_until = millis() + TAIL_MS;
             state      = TAIL;
@@ -332,6 +402,12 @@ void blackbox_init(void) {
 
     size_t avail = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
     size_t bytes = avail > HEAP_RESERVE ? min((size_t)RING_MAX, avail - HEAP_RESERVE) : 0;
+    // The fast burst only if the flight ring keeps at least 30 s without it
+    const size_t fast_bytes = FAST_N * sizeof(Fast);
+    if (bytes >= fast_bytes + SAMPLE_HZ * 30 * sizeof(Sample)) {
+        Fast_buf = (Fast *)heap_caps_malloc(fast_bytes, MALLOC_CAP_8BIT);
+        if (Fast_buf) bytes -= fast_bytes;
+    }
     Ring_cap     = bytes / sizeof(Sample);
     Ring         = Ring_cap >= SAMPLE_HZ * 30 ? (Sample *)heap_caps_malloc(Ring_cap * sizeof(Sample), MALLOC_CAP_8BIT)
                                               : nullptr;
@@ -351,7 +427,8 @@ void blackbox_init(void) {
         });
     }
     Next_seq = newest + 1;
-    link_log('I', "black box: %lu s of flight at %d Hz in RAM, %lu flights stored, barometer %s",
-             (unsigned long)(Ring_cap / SAMPLE_HZ), SAMPLE_HZ, (unsigned long)n, baro_ok() ? "ok" : "missing");
+    link_log('I', "black box: %lu s of flight at %d Hz in RAM, %lu flights stored, barometer %s, fast tilt burst %s",
+             (unsigned long)(Ring_cap / SAMPLE_HZ), SAMPLE_HZ, (unsigned long)n, baro_ok() ? "ok" : "missing",
+             Fast_buf ? "on" : "off (not enough RAM)");
     xTaskCreatePinnedToCore(task_blackbox, "TaskBlackbox", 1024 * 6, NULL, 1, NULL, 0);
 }

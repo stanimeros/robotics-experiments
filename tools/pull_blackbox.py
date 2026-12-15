@@ -12,7 +12,8 @@ Standard library only.
     python3 tools/pull_blackbox.py --host 192.168.1.42
     python3 tools/pull_blackbox.py --decode FILE   # re-decode a saved .bin
 
-Per flight: .bin (raw), .csv (25 Hz samples), -events.txt (log lines).
+Per flight: .bin (raw), .csv (25 Hz samples), -events.txt (log lines), and -fast.csv when the flight has a
+fast tilt burst (2 s at 200 Hz from the first roll/pitch/yaw stick move: rates, angles, motors, sticks).
 v3 adds every sensor: accelerometer (g), barometer (Pa, deg C, and baro_alt_m: height change from the
 first sample, from pressure alone), raw bottom/front ToF in mm.
 v4 adds the height network running in shadow mode: nn_a (-1..1, what it would command: duty = hover x (1 + 0.15 nn_a)),
@@ -33,6 +34,9 @@ SAMPLE_V1 = struct.Struct("<IBBhhhhhhhhHBBBBbbbB")
 SAMPLE_V2 = struct.Struct("<IBBhhhhhhhhHBBBBbbbBBb")  # v2: + below_cm, stick_r
 SAMPLE_V3 = struct.Struct("<IBBhhhhhhhhHBBBBbbbBBbhhhHhHH")  # v3: + ax ay az, baro, baro_c, below_mm, front_mm
 SAMPLE = struct.Struct("<IBBhhhhhhhhHBBBBbbbBBbhhhHhHHbBH")  # v4: + height network (shadow): nn_a, nn_ok, nn_us
+FAST_HDR = struct.Struct("<HHII")  # in the header's spare bytes: fast burst sample size, Hz, count, t0 ms
+FAST = struct.Struct("<hhhhhBBBBbbbB")  # p q r (deg/s*10), roll pitch (deg*100), 4 motors, sticks x y r (*100), mode
+FAST_COLUMNS = ["t", "mode", "p", "q", "r", "roll", "pitch", "m_fr", "m_fl", "m_rr", "m_rl", "stick_x", "stick_y", "stick_r"]
 MAGIC = 0x42424653
 MODES = {0: "INIT", 1: "CAL", 2: "FLY", 3: "PARK", 4: "LOG", 5: "LAND", 6: "FLIP"}
 COLUMNS = ["t", "mode", "link", "undervolt", "roll", "pitch", "yaw", "p", "q", "r", "alt", "alt_ref", "vbat",
@@ -41,7 +45,8 @@ COLUMNS = ["t", "mode", "link", "undervolt", "roll", "pitch", "yaw", "p", "q", "
 
 
 def decode(raw: bytes, stem: pathlib.Path) -> str:
-    magic, version, sample_size, rate, flags, seq, n, ev_len, t0, fw, _ = HEADER.unpack_from(raw)
+    magic, version, sample_size, rate, flags, seq, n, ev_len, t0, fw, spare = HEADER.unpack_from(raw)
+    fast_size, fast_rate, fast_n, fast_t0 = FAST_HDR.unpack_from(spare)
     fmt = {SAMPLE_V1.size: SAMPLE_V1, SAMPLE_V2.size: SAMPLE_V2, SAMPLE_V3.size: SAMPLE_V3, SAMPLE.size: SAMPLE}.get(sample_size)
     if magic != MAGIC or fmt is None:
         raise ValueError(f"{stem}: not a black box record (version {version})")
@@ -72,8 +77,19 @@ def decode(raw: bytes, stem: pathlib.Path) -> str:
         ms, _, text = line.partition(" ")
         lines.append(f"{(int(ms) - t0) / 1000:8.2f}  {text}" if ms.isdigit() else line)
     stem.with_name(stem.name + "-events.txt").write_text("\n".join(lines) + "\n")
+    fast = ""
+    if fast_n and fast_size == FAST.size:
+        base = HEADER.size + n * fmt.size + ev_len
+        with stem.with_name(stem.name + "-fast.csv").open("w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(FAST_COLUMNS)
+            for i in range(fast_n):
+                p_, q_, r_, roll, pitch, fr, fl_, rr, rl, sx, sy, sr, mode = FAST.unpack_from(raw, base + i * FAST.size)
+                w.writerow([f"{(fast_t0 - t0) / 1000 + i / fast_rate:.4f}", MODES.get(mode, mode), p_ / 10, q_ / 10,
+                            r_ / 10, roll / 100, pitch / 100, fr, fl_, rr, rl, sx / 100, sy / 100, sr / 100])
+        fast = f", fast tilt burst {fast_n / fast_rate:.1f} s at {fast_rate} Hz"
     cut = " (start cut: longer than the RAM ring)" if flags & 1 else ""
-    return f"flight {seq}: {n / rate:.0f} s at {rate} Hz, fw {fw.rstrip(b'\0').decode()}{cut}"
+    return f"flight {seq}: {n / rate:.0f} s at {rate} Hz, fw {fw.rstrip(b'\0').decode()}{cut}{fast}"
 
 
 def main() -> None:

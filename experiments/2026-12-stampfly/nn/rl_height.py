@@ -30,21 +30,42 @@ N_OBS = 7
 CLEARANCE_MIN, LIMIT_SINK = 0.2, 0.15  # firmware floor rule: closer than this and not held down -> climb at this
 
 
-def features(e, vz, vz_cmd, vbat, a_prev, integ, pressing, low, dt):
+def features(e, vz, vz_cmd, vbat, a_prev, integ, following, low, dt):
     """The network's 7 inputs and the updated integral. src/nn_height.cpp computes exactly the same.
 
-    e: height target - height (m); vz: climb speed (m/s); vz_cmd: pilot's climb speed (m/s); low: under the floor rule.
-    While the button is held (or the floor rule pushes up) the target follows the drone, so e is ~0: the integral then
-    also collects the climb-speed error, so a weak drone in a downdraft still gets pushed up.
+    e: height target - height (m); vz: climb speed (m/s); vz_cmd: pilot's climb speed (m/s); low: under the floor rule;
+    following: the target is following the drone (button held, braking after release, or the floor rule), see Brake.
+    While following, e is ~0, so the integral also collects the climb-speed error: a weak drone in a downdraft
+    still gets pushed up, and after a release it keeps braking until it has stopped.
     """
     vz_cmd = np.where(low, np.maximum(vz_cmd, LIMIT_SINK), vz_cmd)
-    following = pressing | low
+    following = following | low
     err = np.clip(e, -0.3, 0.3) + np.where(following, 0.5 * np.clip(vz_cmd - vz, -0.5, 0.5), 0.0)
     integ = integ + (err - integ) * dt / I_TAU
     obs = np.stack(np.broadcast_arrays(
         np.clip(e / 0.3, -3, 3), np.clip(vz / 0.5, -3, 3), vz_cmd / sim.PILOT_VZ, (vbat - 3.8) / 0.3,
         a_prev, integ / 0.1, following.astype(float)), -1).astype(np.float32)
     return obs, integ
+
+
+class Brake:
+    """The firmware's button logic (flight_control.cpp): after a release the height target keeps following the drone
+    while it brakes, until it has stopped (|climb speed| < 0.05 m/s) or for at most 1 s; then it holds there."""
+
+    def __init__(self, n):
+        self.was = np.zeros(n, bool)
+        self.on = np.zeros(n, bool)
+        self.t = np.zeros(n)
+
+    def reset(self, m):
+        self.was[m] = self.on[m] = False
+
+    def update(self, pressing, vz, dt):
+        released = self.was & ~pressing
+        self.t = np.where(released, 0.0, self.t + dt)
+        self.on = ~pressing & (self.on | released) & ~((np.abs(vz) < 0.05) | (self.t > 1.0))
+        self.was = pressing.copy()
+        return pressing | self.on
 
 
 class Controller:
@@ -57,6 +78,7 @@ class Controller:
         self.a_prev = np.zeros(n)
         self.duty = np.zeros(n)
         self.thr = np.zeros(n)
+        self.brake = Brake(n)
 
     def filt(self, target):
         """The firmware's output path, same as for the PID: Thrust_filtered (10 ms), then the duty filter (3 ms)."""
@@ -66,6 +88,7 @@ class Controller:
 
     def reset(self, m, s):
         self.z_hold[m] = s.z_est[m]
+        self.brake.reset(m)
         self.integ[m] = 0
         self.a_prev[m] = 0
         self.duty[m] = self.thr[m] = sim.hover_duty(s.v_oc[m])
@@ -73,12 +96,13 @@ class Controller:
     def obs(self, s):
         pressing = np.abs(s.stick) >= 0.2
         low = (s.z_est < CLEARANCE_MIN) & (s.stick > -0.2)
-        # while the button is held the height target follows the drone (like the firmware); on release it stays
-        self.z_hold = np.where(pressing | low, s.z_est, self.z_hold)
+        vz = getattr(s, "vz_est_n", s.vz_est)
+        following = self.brake.update(pressing, vz, SUBSTEPS * sim.DT)
+        # the height target follows the drone while the button is held and while braking after it (like the firmware)
+        self.z_hold = np.where(following | low, s.z_est, self.z_hold)
         vz_cmd = s.vz_cmd if hasattr(s, "vz_cmd") else np.zeros(self.n)
-        obs, self.integ = features(self.z_hold - s.z_est, getattr(s, "vz_est_n", s.vz_est), vz_cmd,
-                                   getattr(s, "vmeas", s.v_oc), self.a_prev, self.integ, pressing, low,
-                                   SUBSTEPS * sim.DT)
+        obs, self.integ = features(self.z_hold - s.z_est, vz, vz_cmd, getattr(s, "vmeas", s.v_oc), self.a_prev,
+                                   self.integ, following, low, SUBSTEPS * sim.DT)
         return obs
 
     def duty_target(self, a, s):
@@ -186,9 +210,11 @@ def nn_forward(weights, x):
     return x[:, 0]
 
 
-def run(controller, n=200, seed=123, randomize=True, seconds=EPISODE_S, harsh=False):
+def run(controller, n=200, seed=123, randomize=True, seconds=EPISODE_S, harsh=False, battery=None):
     """Fly n episodes with 'pid' or 'nn'; returns metrics."""
     s = sim.Sim(n, seed, randomize, harsh)
+    if battery is not None:
+        s.v_oc[:] = battery
     m = np.ones(n, bool)
     s.pilot()
     pid = sim.FirmwarePID(n)
@@ -197,6 +223,9 @@ def run(controller, n=200, seed=123, randomize=True, seconds=EPISODE_S, harsh=Fa
     c.reset(m, s)
     w = mlp_weights() if controller == "nn" else None
     hold_t = np.zeros(n)
+    was_press = np.zeros(n, bool)
+    since_rel = np.full(n, np.inf)
+    z_rel, rel_dir, os_max, overshoots = np.zeros(n), np.zeros(n), np.zeros(n), []
     log = {k: [] for k in ("hold_err", "climb_err", "duty", "crash")}
     crashed = np.zeros(n, bool)
     hold_ref = s.z_est.copy()
@@ -215,6 +244,19 @@ def run(controller, n=200, seed=123, randomize=True, seconds=EPISODE_S, harsh=Fa
         # metrics are independent of how each controller defines its target:
         # hold = button released for > 1.5 s: deviation from the height 1.5 s after release (sag + bobbing)
         idle = np.abs(s.stick) < 0.2
+        # overshoot: how far it keeps going past where the button was released, within 2 s
+        released = was_press & idle
+        rel_dir = np.where(released, np.sign(prev_cmd), rel_dir) if k else rel_dir
+        z_rel = np.where(released, s.z, z_rel)
+        os_max = np.where(released, 0.0, os_max)
+        since_rel = np.where(released, 0.0, since_rel + sim.DT)
+        since_rel = np.where(~idle, np.inf, since_rel)
+        tracking = since_rel <= 2.0
+        os_max = np.where(tracking, np.maximum(os_max, rel_dir * (s.z - z_rel)), os_max)
+        done_os = (since_rel > 2.0) & (since_rel - sim.DT <= 2.0)
+        overshoots += list(os_max[done_os & (rel_dir != 0)])
+        was_press = ~idle
+        prev_cmd = s.vz_cmd.copy()
         hold_t = np.where(idle, hold_t + sim.DT, 0)
         hold_ref = np.where(hold_t < 1.5, s.z, hold_ref)
         if k % 4 == 0:
@@ -229,6 +271,7 @@ def run(controller, n=200, seed=123, randomize=True, seconds=EPISODE_S, harsh=Fa
         climb_rms=np.sqrt(np.nanmean(ce ** 2)),
         duty_jitter=np.mean(np.abs(np.diff(np.array(log["duty"]), axis=0))) * 1000,
         crashes=int(crashed.sum()),
+        overshoot_cm=100 * np.mean(overshoots) if overshoots else float("nan"),
     )
 
 
@@ -237,11 +280,11 @@ def compare():
                                     (True, False, "randomised drones (motor curve, lag, drag, hover +-6%)"),
                                     (True, True, "randomised + worst-case sensors (30 Hz height, 3x noise, slow climb speed)")):
         print(f"\n{label}, 200 episodes x 15 s, same pilot and air for both:")
-        print(f"  {'':5s} {'hold rms':>9s} {'hold p95':>9s} {'climb rms':>10s} {'duty jitter':>12s} {'crashes':>8s}")
+        print(f"  {'':5s} {'hold rms':>9s} {'hold p95':>9s} {'climb rms':>10s} {'overshoot':>10s} {'duty jitter':>12s} {'crashes':>8s}")
         for ctl in ("pid", "nn"):
             r = run(ctl, randomize=randomize, harsh=harsh)
             print(f"  {ctl:5s} {r['hold_rms_cm']:7.1f}cm {r['hold_p95_cm']:7.1f}cm {r['climb_rms']:7.3f}m/s "
-                  f"{r['duty_jitter']:10.2f}e-3 {r['crashes']:8d}")
+                  f"{r['overshoot_cm']:8.1f}cm {r['duty_jitter']:10.2f}e-3 {r['crashes']:8d}")
 
 
 def replay():
@@ -260,14 +303,16 @@ def replay():
         seg = seg[seg.t > seg.t.iloc[0] + 3].reset_index(drop=True)  # after the takeoff hop
         t, z = seg.t.to_numpy(), seg.alt.to_numpy()
         vz = np.convolve(np.gradient(z, t), np.ones(3) / 3, "same")  # Alt_velocity is not logged
-        integ, a_prev, out = 0.0, 0.0, []
+        integ, a_prev, out, brake = 0.0, 0.0, [], Brake(1)
         for i in range(len(seg)):
             sz = seg.stick_z.iloc[i]
             press = abs(sz) >= 0.2
             e = seg.alt_ref.iloc[i] - z[i]
             low = seg.below_mm.iloc[i] / 1000 < CLEARANCE_MIN and sz > -0.2 if "below_mm" in seg else False
+            dt = t[i] - t[max(i - 1, 0)]
+            following = brake.update(np.array([press]), np.array([vz[i]]), dt)[0]
             x, integ = features(e, vz[i], sim.PILOT_VZ * sz if press else 0.0, seg.vbat.iloc[i], a_prev, integ,
-                                np.bool_(press), np.bool_(low), t[i] - t[max(i - 1, 0)])
+                                np.bool_(following), np.bool_(low), dt)
             x = x[None]
             a_prev = float(np.clip(nn_forward(w, x)[0], -1, 1))
             out.append(a_prev)
@@ -275,6 +320,15 @@ def replay():
         pid = np.clip((seg.duty / sim.hover_duty(seg.vbat) - 1) / ACT_RANGE, -1, 1).to_numpy()
         print(f"{seg.flight[0]}: NN mean {a.mean():+.2f} sd {a.std():.2f} at limit {100 * (abs(a) > 0.99).mean():3.0f}%"
               f"  | PID mean {pid.mean():+.2f} sd {pid.std():.2f} | agreement (corr) {np.corrcoef(a, pid)[0, 1]:+.2f}")
+
+
+def battery_check():
+    """Full vs tired battery: does the network cope with the sag better than the PID?"""
+    print(f"\nby battery (randomised drones, realistic air, 200 episodes each):")
+    for v in (4.1, 3.8, 3.5):
+        rp, rn = run("pid", battery=v), run("nn", battery=v)
+        print(f"  {v:.1f} V: hold PID {rp['hold_rms_cm']:4.1f} cm / NN {rn['hold_rms_cm']:4.1f} cm | "
+              f"overshoot PID {rp['overshoot_cm']:4.1f} / NN {rn['overshoot_cm']:4.1f} cm | floor PID {rp['crashes']} / NN {rn['crashes']}")
 
 
 def cfloat(v):
@@ -300,7 +354,7 @@ def export():
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["train", "compare", "replay", "export"])
+    ap.add_argument("cmd", choices=["train", "compare", "battery", "replay", "export"])
     ap.add_argument("--steps", type=float, default=3e6)
     a = ap.parse_args()
-    {"train": lambda: train(a.steps), "compare": compare, "replay": replay, "export": export}[a.cmd]()
+    {"train": lambda: train(a.steps), "compare": compare, "battery": battery_check, "replay": replay, "export": export}[a.cmd]()
