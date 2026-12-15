@@ -27,6 +27,26 @@ I_TAU = 2.0           # s, leaky integral of the height error
 N_OBS = 7
 
 
+CLEARANCE_MIN, LIMIT_SINK = 0.2, 0.15  # firmware floor rule: closer than this and not held down -> climb at this
+
+
+def features(e, vz, vz_cmd, vbat, a_prev, integ, pressing, low, dt):
+    """The network's 7 inputs and the updated integral. src/nn_height.cpp computes exactly the same.
+
+    e: height target - height (m); vz: climb speed (m/s); vz_cmd: pilot's climb speed (m/s); low: under the floor rule.
+    While the button is held (or the floor rule pushes up) the target follows the drone, so e is ~0: the integral then
+    also collects the climb-speed error, so a weak drone in a downdraft still gets pushed up.
+    """
+    vz_cmd = np.where(low, np.maximum(vz_cmd, LIMIT_SINK), vz_cmd)
+    following = pressing | low
+    err = np.clip(e, -0.3, 0.3) + np.where(following, 0.5 * np.clip(vz_cmd - vz, -0.5, 0.5), 0.0)
+    integ = integ + (err - integ) * dt / I_TAU
+    obs = np.stack(np.broadcast_arrays(
+        np.clip(e / 0.3, -3, 3), np.clip(vz / 0.5, -3, 3), vz_cmd / sim.PILOT_VZ, (vbat - 3.8) / 0.3,
+        a_prev, integ / 0.1, following.astype(float)), -1).astype(np.float32)
+    return obs, integ
+
+
 class Controller:
     """Shared by the RL env and the comparison: holds the hold-height and the observation features."""
 
@@ -52,21 +72,14 @@ class Controller:
 
     def obs(self, s):
         pressing = np.abs(s.stick) >= 0.2
+        low = (s.z_est < CLEARANCE_MIN) & (s.stick > -0.2)
         # while the button is held the height target follows the drone (like the firmware); on release it stays
-        self.z_hold = np.where(pressing, s.z_est, self.z_hold)
-        e = self.z_hold - s.z_est
-        self.integ += (np.clip(e, -0.3, 0.3) - self.integ) * (SUBSTEPS * sim.DT) / I_TAU
-        v = getattr(s, "vmeas", s.v_oc)
-        vz = getattr(s, "vz_est_n", s.vz_est)
-        return np.stack([
-            np.clip(e / 0.3, -3, 3),
-            np.clip(vz / 0.5, -3, 3),
-            s.vz_cmd / sim.PILOT_VZ if hasattr(s, "vz_cmd") else np.zeros(self.n),
-            (v - 3.8) / 0.3,
-            self.a_prev,
-            self.integ / 0.1,
-            pressing.astype(float),
-        ], 1).astype(np.float32)
+        self.z_hold = np.where(pressing | low, s.z_est, self.z_hold)
+        vz_cmd = s.vz_cmd if hasattr(s, "vz_cmd") else np.zeros(self.n)
+        obs, self.integ = features(self.z_hold - s.z_est, getattr(s, "vz_est_n", s.vz_est), vz_cmd,
+                                   getattr(s, "vmeas", s.v_oc), self.a_prev, self.integ, pressing, low,
+                                   SUBSTEPS * sim.DT)
+        return obs
 
     def duty_target(self, a, s):
         v = getattr(s, "vmeas", s.v_oc)
@@ -103,7 +116,7 @@ class HeightEnv(VecEnv):
         obs = c.obs(s)
         e = c.z_hold - s.z
         ve = s.vz - s.vz_cmd
-        rew = (1 - np.abs(e) / 0.15 - 0.5 * np.abs(ve) / 0.3 - 0.15 * a ** 2 - 1.5 * np.abs(a - c.a_prev))
+        rew = (1 - np.abs(e) / 0.15 - 1.0 * np.abs(ve) / 0.3 - 0.15 * a ** 2 - 1.5 * np.abs(a - c.a_prev))
         rew = np.maximum(rew, -3) - 100 * crashed
         c.a_prev = a
         self.ep_ret += rew
@@ -223,7 +236,7 @@ def compare():
     for randomize, harsh, label in ((False, False, "nominal drone"),
                                     (True, False, "randomised drones (motor curve, lag, drag, hover +-6%)"),
                                     (True, True, "randomised + worst-case sensors (30 Hz height, 3x noise, slow climb speed)")):
-        print(f"\n{label}, 200 episodes x 15 s, same pilot and gusts for both:")
+        print(f"\n{label}, 200 episodes x 15 s, same pilot and air for both:")
         print(f"  {'':5s} {'hold rms':>9s} {'hold p95':>9s} {'climb rms':>10s} {'duty jitter':>12s} {'crashes':>8s}")
         for ctl in ("pid", "nn"):
             r = run(ctl, randomize=randomize, harsh=harsh)
@@ -252,9 +265,10 @@ def replay():
             sz = seg.stick_z.iloc[i]
             press = abs(sz) >= 0.2
             e = seg.alt_ref.iloc[i] - z[i]
-            integ += (np.clip(e, -0.3, 0.3) - integ) * (t[i] - t[max(i - 1, 0)]) / I_TAU
-            x = np.array([[np.clip(e / 0.3, -3, 3), np.clip(vz[i] / 0.5, -3, 3), sz if press else 0.0,
-                           (seg.vbat.iloc[i] - 3.8) / 0.3, a_prev, integ / 0.1, float(press)]], np.float32)
+            low = seg.below_mm.iloc[i] / 1000 < CLEARANCE_MIN and sz > -0.2 if "below_mm" in seg else False
+            x, integ = features(e, vz[i], sim.PILOT_VZ * sz if press else 0.0, seg.vbat.iloc[i], a_prev, integ,
+                                np.bool_(press), np.bool_(low), t[i] - t[max(i - 1, 0)])
+            x = x[None]
             a_prev = float(np.clip(nn_forward(w, x)[0], -1, 1))
             out.append(a_prev)
         a = np.array(out)

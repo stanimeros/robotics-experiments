@@ -1,4 +1,4 @@
-// See nn_height.hpp. The observation must match Controller.obs() in nn/rl_height.py exactly.
+// See nn_height.hpp. The inputs must match features() in nn/rl_height.py exactly.
 #include "nn_height.hpp"
 #include <Arduino.h>
 #include <math.h>
@@ -12,6 +12,7 @@
 #define NN_DT       0.01f
 #define NN_I_TAU    2.0f     // s, leaky integral of the height error
 #define NN_PILOT_VZ 0.4f     // = PILOT_VZ_MPS in flight_control.cpp
+#define NN_LIMIT_SINK 0.15f  // = LIMIT_SINK_MPS: the floor rule's climb speed
 
 volatile float Nn_action = 0.0f;
 volatile uint16_t Nn_us  = 0;
@@ -60,9 +61,15 @@ void nn_height_update(void) {
     const bool pressing = fabsf(z) >= 0.2f;
     float vz_cmd        = pressing ? NN_PILOT_VZ * z : 0.0f;
     if (vz_cmd > 0 && Altitude2 >= ALT_REF_CAP) vz_cmd = 0.0f;
+    // Floor rule, as for the PID: closer than CLEARANCE_MIN_M and not held down -> climb back
+    const bool low = Clearance < CLEARANCE_MIN_M && z > -0.2f;
+    if (low && vz_cmd < NN_LIMIT_SINK) vz_cmd = NN_LIMIT_SINK;
+    const bool following = pressing || low;
     // Same target as the PID: Alt_ref follows the drone while the button is held and covers the takeoff hop and limits
     const float e = Alt_ref - Altitude2;
-    Integ += (clampf(e, -0.3f, 0.3f) - Integ) * NN_DT / NN_I_TAU;
+    // While following, e is ~0, so the integral also collects the climb-speed error
+    const float err = clampf(e, -0.3f, 0.3f) + (following ? 0.5f * clampf(vz_cmd - Alt_velocity, -0.5f, 0.5f) : 0.0f);
+    Integ += (err - Integ) * NN_DT / NN_I_TAU;
 
     const float x[NN_H_IN] = {
         clampf(e / 0.3f, -3.0f, 3.0f),
@@ -71,7 +78,7 @@ void nn_height_update(void) {
         (Voltage - 3.8f) / 0.3f,
         A_prev,
         Integ / 0.1f,
-        pressing ? 1.0f : 0.0f,
+        following ? 1.0f : 0.0f,
     };
     const float a = clampf(forward(x), -1.0f, 1.0f);
     A_prev = Nn_action = a;

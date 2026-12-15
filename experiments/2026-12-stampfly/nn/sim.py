@@ -2,13 +2,16 @@
 
 Physics (400 Hz, like the firmware loop):
     effective motor voltage  u = duty * Vbat, through a first-order motor lag tau
-    vertical accel           a = g * ((u / u_hover(V)) ** ex * cos(tilt) - 1) - drag * vz + gust
+    vertical accel           a = g * ((u / u_hover(V)) ** ex * cos(tilt) - 1) - drag * vz + air
+    air: slowly wandering vertical push (random walk pulled back to 0, strength air_sd, time scale air_tau):
+    room currents, prop wash off the floor and furniture. Strength fitted so the PID wobbles like the real drone
+    on the same logged flights (sim_on_log.py --fit).
 Measured from the black box: the drone hovers at the firmware's hover_duty(V) (duty x V = 2.40 at 3.9 V up to
 2.51 at 3.4 V, within 1% on every v3 flight), so u_hover(V) = hover_duty(V) * V, randomised +-6%.
 Not identifiable from the logs (closed-loop data): ex, tau, drag -- randomised over plausible ranges.
 
 Pilot model: the up/down button (stick_z in -1..1) for 0.5-3 s at a time, forward flight tilting the drone
-0-15 deg (less vertical thrust), gusts, and a battery between 3.45 and 4.1 V that sags under load.
+0-15 deg (less vertical thrust), the wandering air, and a battery between 3.45 and 4.1 V that sags under load.
 
 The controller sees what the firmware has: estimated height and climb speed (noisy, slightly late), battery
 voltage, and the pilot's stick. Its output is a duty in the same +-15% window around hover that the
@@ -20,6 +23,7 @@ G = 9.81
 DT = 1 / 400
 BATTERY_VOLTAGE = 3.7     # firmware constant
 PILOT_VZ = 0.4            # m/s at full button (PILOT_VZ_MPS)
+AIR_SD, AIR_TAU = 0.25, 1.0  # m/s^2, s: wandering vertical air, fitted by sim_on_log.py --fit (real hold 7.1 cm)
 Z_MIN, Z_MAX = 0.35, 1.2  # the pilot does not press down below / up above (firmware: ALT_REF_CAP)
 
 
@@ -60,7 +64,7 @@ class Sim:
 
     def reset(self, m):
         if not hasattr(self, "z"):
-            for k in ("z vz ue tilt tilt_tgt gust gust_tgt z_ref stick stick_left v_oc u_h ex tau drag "
+            for k in ("z vz ue tilt tilt_tgt air air_sd air_tau z_ref stick stick_left v_oc u_h ex tau drag "
                       "r_bat t z_est vz_est zn noise_k vz_tau tof_per").split():
                 setattr(self, k, np.zeros(self.n))
         k = m.sum()
@@ -75,7 +79,10 @@ class Sim:
         self.r_bat[m] = self._u(0.1, 0.35, m, 0.2)  # V of sag per unit duty above hover
         self.v_oc[m] = self.rng.uniform(3.5, 4.15, k)
         self.ue[m] = hover_duty(self.v_oc[m]) * self.v_oc[m] * self.u_h[m]
-        self.tilt[m] = self.tilt_tgt[m] = self.gust[m] = self.gust_tgt[m] = 0
+        self.tilt[m] = self.tilt_tgt[m] = 0
+        self.air_sd[m] = self._u(AIR_SD * 0.5, AIR_SD * 1.5, m, AIR_SD)
+        self.air_tau[m] = self._u(AIR_TAU * 0.5, AIR_TAU * 2, m, AIR_TAU)
+        self.air[m] = self.rng.normal(0, 1, k) * self.air_sd[m]
         self.stick[m] = 0
         self.stick_left[m] = self.rng.uniform(0.5, 2.0, k)
         self.z_est[m] = self.z[m]
@@ -95,7 +102,7 @@ class Sim:
         return self.v_oc - self.r_bat * np.maximum(duty - 0.6, 0) * 4
 
     def pilot(self):
-        """Advance the pilot: new button press / release, forward flight tilt, gusts."""
+        """Advance the pilot: new button press / release, forward flight tilt."""
         self.stick_left -= DT
         new = self.stick_left <= 0
         if new.any():
@@ -106,7 +113,6 @@ class Sim:
             self.stick[new] = s
             self.stick_left[new] = np.where(s == 0, self.rng.uniform(1, 3, k), self.rng.uniform(0.3, 1.5, k))
             self.tilt_tgt[new] = np.where(self.rng.random(k) < 0.4, np.radians(self.rng.uniform(0, 15, k)), 0)
-            self.gust_tgt[new] = self.rng.normal(0, 0.15, k)  # m/s^2, indoor air / prop wash off furniture
         # climbing past the limits stops (firmware: ALT_REF_CAP / CLEARANCE_MIN)
         vz_cmd = PILOT_VZ * self.stick
         vz_cmd = np.where((self.z_est >= Z_MAX) & (vz_cmd > 0), 0, vz_cmd)
@@ -115,7 +121,6 @@ class Sim:
         self.vz_cmd = vz_cmd
         self.z_ref = np.clip(self.z_ref + vz_cmd * DT, Z_MIN, Z_MAX)
         self.tilt += (self.tilt_tgt - self.tilt) * DT / 0.15
-        self.gust += (self.gust_tgt - self.gust) * DT / 0.5
 
     def step(self, duty):
         """One 400 Hz physics step with the commanded motor duty (0..1, average of the 4 motors)."""
@@ -123,7 +128,8 @@ class Sim:
         self.ue += (duty * v - self.ue) * DT / self.tau
         u_h = hover_duty(v) * v * self.u_h
         a = G * (np.maximum(self.ue / u_h, 0) ** self.ex * np.cos(self.tilt) - 1) - self.drag * self.vz
-        a += self.gust + self.rng.normal(0, 0.5, self.n)  # prop wash / turbulence
+        self.air += (-self.air * DT + self.air_sd * np.sqrt(2 * self.air_tau * DT) * self.rng.normal(0, 1, self.n)) / self.air_tau
+        a += self.air + self.rng.normal(0, 0.5, self.n)  # + fast turbulence
         self.vz += a * DT
         self.z += self.vz * DT
         self.t += DT
