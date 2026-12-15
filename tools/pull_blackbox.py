@@ -45,7 +45,7 @@ MODES = {0: "INIT", 1: "CAL", 2: "FLY", 3: "PARK", 4: "LOG", 5: "LAND", 6: "FLIP
 COLUMNS = ["t", "mode", "link", "undervolt", "roll", "pitch", "yaw", "p", "q", "r", "alt", "alt_ref", "vbat",
            "m_fr", "m_fl", "m_rr", "m_rl", "stick_x", "stick_y", "stick_z", "front_cm", "below_cm", "stick_r",
            "ax", "ay", "az", "baro_pa", "baro_c", "baro_alt_m", "below_mm", "front_mm", "nn_t", "nn_r", "nn_p", "nn_y",
-           "nn_ok", "nn_us", "loop_max_us"]
+           "nn_ok", "nn_us", "loop_max_us", "nn_on"]
 
 
 def decode(raw: bytes, stem: pathlib.Path) -> str:
@@ -83,7 +83,8 @@ def decode(raw: bytes, stem: pathlib.Path) -> str:
                 extra = [ax / 1000, ay / 1000, az / 1000, pa or "", baro_c / 100, balt, below_mm, front_mm, *nn]
             w.writerow([f"{(t - t0) / 1000:.2f}", MODES.get(mode, mode), fl & 1, (fl >> 1) & 1,
                         roll / 100, pitch / 100, yaw / 100, p / 10, q / 10, r / 10, alt / 1000, ref / 1000,
-                        mv / 1000, fr, fl_, rr, rl, sx / 100, sy / 100, sz / 100, front, below, sr, *extra])
+                        mv / 1000, fr, fl_, rr, rl, sx / 100, sy / 100, sz / 100, front, below, sr, *extra,
+                        (fl >> 3) & 1])  # nn_on (fw 0.7.0+): the pilot network was driving the motors
     events = raw[HEADER.size + n * fmt.size:][:ev_len].decode("utf-8", "replace")
     # Event lines carry the drone's millis(); make them relative to the first sample like the CSV
     lines = []

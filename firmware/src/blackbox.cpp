@@ -161,7 +161,7 @@ void blackbox_sample(void) {
     Sample &s = Ring[Head % Ring_cap];
     s.t_ms    = millis();
     s.mode    = Mode;
-    s.flags   = (rc_isconnected() ? 1 : 0) | (Under_voltage_flag ? 2 : 0) | (Nn_ok ? 4 : 0);
+    s.flags   = (rc_isconnected() ? 1 : 0) | (Under_voltage_flag ? 2 : 0) | (Nn_ok ? 4 : 0) | (Nn_active ? 8 : 0);
     s.roll    = clamp16(Roll_angle * RAD_TO_DEG * 100.0f);
     s.pitch   = clamp16(Pitch_angle * RAD_TO_DEG * 100.0f);
     s.yaw     = clamp16(Yaw_angle * RAD_TO_DEG * 100.0f);

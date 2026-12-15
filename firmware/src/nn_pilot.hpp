@@ -1,5 +1,7 @@
-// The pilot network, SHADOW MODE: it runs next to the PID chain every 2nd loop while flying or landing and its four
-// outputs (thrust, roll, pitch, yaw push, each -1..1) are only recorded in the black box. It never drives the motors.
+// The pilot network. It runs next to the PID chain every 2nd loop while flying or landing (shadow), and once per
+// flight it flies for real: after a 3 s steady hover (sticks centred) it drives the motors, following the app's
+// sticks, until landing. The PID takes back over on tilt > 25 deg, height 0.3 m off, a stale height sensor, an
+// output pinned at its limit, or landing (nn_pilot.cpp, supervise()). The PID always lands. Outputs: thrust, roll, pitch, yaw push, each -1..1.
 // Inputs are built exactly like Pilot.obs() in nn/rl_pilot.py; weights in nn_pilot_weights.h (rl_pilot.py export).
 #pragma once
 #include <stdint.h>
@@ -10,3 +12,5 @@ void nn_pilot_update(void);  // call once per loop, after the PID chain has set 
 extern volatile float Nn_out[4];  // last outputs: thrust, roll, pitch, yaw push (-1..1)
 extern volatile uint16_t Nn_us;   // time of the last forward pass, microseconds
 extern volatile uint8_t Nn_ok;    // 1 = self-test passed
+extern volatile uint8_t Nn_active;  // 1 = the network is driving the motors (rate_control uses nn_pilot_duty)
+void nn_pilot_duty(float duty[4]);  // its motor duties FR, FL, RR, RL (before the duty filter and 0..0.95 clamp)

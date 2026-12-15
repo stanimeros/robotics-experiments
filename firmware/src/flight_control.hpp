@@ -74,6 +74,7 @@ void set_duty_fr(float duty);
 void set_duty_fl(float duty);
 void set_duty_rr(float duty);
 void set_duty_rl(float duty);
+float hover_duty(float voltage);  // hover thrust duty at this battery voltage
 
 // グローバル変数
 extern volatile uint8_t Mode;

@@ -17,9 +17,22 @@
 #define LIMIT_SINK  0.15f   // the floor rule's climb speed (LIMIT_SINK_MPS)
 #define BRAKE_LOOPS 400     // the PID's braking window after an up/down release, in loops
 
+// Real control (fw 0.7.0): once per flight, after a steady hover, the network takes over and flies the app's
+// sticks until landing; the PID chain keeps running underneath and takes back over on any check in supervise().
+#define NN_STEADY_MS   3000   // steady hover this long before it takes over
+#define NN_TILT_MAX    25.0f  // deg: more -> PID
+#define NN_ALT_ERR_MAX 0.30f  // m from the height target -> PID
+#define NN_SAT_MS      500    // an output pinned at its limit this long -> PID
+#define LIM_T  0.15f          // output scaling, as trained (rl_pilot.LIM_*)
+#define LIM_RP 0.20f
+#define LIM_Y  0.15f
+
 volatile float Nn_out[4] = {0, 0, 0, 0};
 volatile uint16_t Nn_us  = 0;
 volatile uint8_t Nn_ok   = 0;
+volatile uint8_t Nn_active = 0;
+static bool Nn_used = false;  // it gets one window per flight
+static uint32_t Steady_since = 0, Active_since = 0, Sat_since = 0;
 
 #define HIST (NN_P_IN - 18) / 4  // past outputs the network sees (rl_pilot.HIST); [0] = the last one
 static float A_hist[4][4] = {};
@@ -58,6 +71,59 @@ void nn_pilot_init(void) {
              Nn_ok ? "ok" : "FAILED", err);
 }
 
+static float tilt_now_deg(void) { return fmaxf(fabsf(Roll_angle), fabsf(Pitch_angle)) * (float)RAD_TO_DEG; }
+static bool sticks_moved(void) {
+    return fabsf(Stick_input[0]) > 0.05f || fabsf(Stick_input[1]) > 0.05f || fabsf(Stick_input[2]) > 0.05f ||
+           Stick[RUDDER] != 0.0f;
+}
+
+static void hand_back(char level, const char *why) {
+    Nn_active = 0;
+    link_log(level, "NN pilot -> PID: %s (after %.1f s)", why, (millis() - Active_since) / 1000.0f);
+}
+
+// Every loop: take over after a steady hover, give back on the first sign of trouble
+static void supervise(void) {
+    const uint32_t now = millis();
+    const float tilt   = tilt_now_deg();
+    const float aerr   = fabsf(Alt_ref - Altitude2);
+    if (Nn_active) {
+        bool pinned = false;
+        for (int k = 0; k < 4; k++) pinned |= fabsf(Nn_out[k]) >= 0.99f;
+        Sat_since = pinned ? (Sat_since ? Sat_since : now) : 0;
+        if (Mode != FLIGHT_MODE)
+            hand_back('I', "landing");
+        else if (tilt > NN_TILT_MAX)
+            hand_back('W', "tilt over 25 deg");
+        else if (aerr > NN_ALT_ERR_MAX)
+            hand_back('W', "height 0.3 m off target");
+        else if (!tof_fresh(300))
+            hand_back('W', "height sensor silent");
+        else if (Sat_since && now - Sat_since > NN_SAT_MS)
+            hand_back('W', "an output pinned at its limit");
+        return;
+    }
+    const bool steady = Nn_ok && !Nn_used && Mode == FLIGHT_MODE && !sticks_moved() && tilt < 10.0f && aerr < 0.10f &&
+                        fabsf(Alt_velocity) < 0.2f && Clearance >= 0.3f && tof_fresh(300);
+    Steady_since = steady ? (Steady_since ? Steady_since : now) : 0;
+    if (Steady_since && now - Steady_since > NN_STEADY_MS) {
+        Nn_active = 1;
+        Nn_used   = true;
+        Active_since = now;
+        Sat_since    = 0;
+        link_log('I', "NN pilot in control (%s), PID standing by", NN_P_NAME);
+    }
+}
+
+void nn_pilot_duty(float duty[4]) {
+    const float T = hover_duty(Voltage) * (1.0f + LIM_T * Nn_out[0]);
+    const float R = LIM_RP * Nn_out[1], P = LIM_RP * Nn_out[2], Y = LIM_Y * Nn_out[3];
+    duty[0] = T - R + P + Y;  // FR  (rl_pilot.mixer, same signs as the firmware mixer)
+    duty[1] = T + R + P - Y;  // FL
+    duty[2] = T - R - P - Y;  // RR
+    duty[3] = T + R - P + Y;  // RL
+}
+
 void nn_pilot_update(void) {
     static uint8_t div      = 0;
     static uint32_t last_us = 0;
@@ -70,8 +136,12 @@ void nn_pilot_update(void) {
         Was_press = Braking = false;
         div       = 0;
         last_us   = 0;
+        Nn_active = 0;
+        Nn_used   = false;
+        Steady_since = 0;
         return;
     }
+    supervise();
     // the PID's braking window counts loops, so count every loop here
     if (Brake_loops < 65535) Brake_loops++;
     if (++div < NN_PERIOD) return;
@@ -144,6 +214,19 @@ void nn_pilot_update(void) {
     forward(x, y);
     for (int h = 3; h > 0; h--)
         for (int k = 0; k < 4; k++) A_hist[h][k] = A_hist[h - 1][k];
-    for (int k = 0; k < 4; k++) A_hist[0][k] = Nn_out[k] = clampf(y[k], -1, 1);
+    for (int k = 0; k < 4; k++) Nn_out[k] = clampf(y[k], -1, 1);
+    if (Nn_active) {
+        for (int k = 0; k < 4; k++) A_hist[0][k] = Nn_out[k];
+    } else {
+        // Standing by: it sees what was really sent to the motors (the PID's), as it would if it had chosen that.
+        // Its own unused outputs latched it (flight 6: thrust stuck at -0.33 in hover from the climb).
+        const float fr = FrontRight_motor_duty, fl = FrontLeft_motor_duty, rr = RearRight_motor_duty,
+                    rl = RearLeft_motor_duty;
+        const float h = hover_duty(Voltage);
+        A_hist[0][0] = clampf(((fr + fl + rr + rl) / 4 / h - 1) / LIM_T, -1, 1);
+        A_hist[0][1] = clampf((fl + rl - fr - rr) / 4 / LIM_RP, -1, 1);
+        A_hist[0][2] = clampf((fr + fl - rr - rl) / 4 / LIM_RP, -1, 1);
+        A_hist[0][3] = clampf((fr + rl - fl - rr) / 4 / LIM_Y, -1, 1);
+    }
     Nn_us = (uint16_t)min<uint32_t>(micros() - t0, 65535);
 }

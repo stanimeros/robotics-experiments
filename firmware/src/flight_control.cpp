@@ -653,7 +653,7 @@ float get_trim_duty(float voltage) {
 // and overshot 0.4 -> 0.63 m. Lower it if takeoffs overshoot, raise it if they sag.
 #define HOVER_SCALE 0.97f
 
-static float hover_duty(float voltage) {
+float hover_duty(float voltage) {
     return get_trim_duty(voltage) * HOVER_SCALE;
 }
 
@@ -960,19 +960,21 @@ void rate_control(void) {
         }
 
         // Motor Control
-        // 正規化Duty
-        FrontRight_motor_duty = Duty_fr.update(
-            (Thrust_command + vk * (-Roll_rate_command + Pitch_rate_command + Yaw_rate_command) * 0.25f) / BATTERY_VOLTAGE,
-            Interval_time);
-        FrontLeft_motor_duty = Duty_fl.update(
-            (Thrust_command + vk * (Roll_rate_command + Pitch_rate_command - Yaw_rate_command) * 0.25f) / BATTERY_VOLTAGE,
-            Interval_time);
-        RearRight_motor_duty = Duty_rr.update(
-            (Thrust_command + vk * (-Roll_rate_command - Pitch_rate_command - Yaw_rate_command) * 0.25f) / BATTERY_VOLTAGE,
-            Interval_time);
-        RearLeft_motor_duty = Duty_rl.update(
-            (Thrust_command + vk * (Roll_rate_command - Pitch_rate_command + Yaw_rate_command) * 0.25f) / BATTERY_VOLTAGE,
-            Interval_time);
+        // 正規化Duty. The PID chain above always runs; while the pilot network is in control (nn_pilot.cpp) its
+        // duties go to the motors instead, through the same filter and limits.
+        float d[4];
+        if (Nn_active && Mode == FLIGHT_MODE) {
+            nn_pilot_duty(d);
+        } else {
+            d[0] = (Thrust_command + vk * (-Roll_rate_command + Pitch_rate_command + Yaw_rate_command) * 0.25f) / BATTERY_VOLTAGE;
+            d[1] = (Thrust_command + vk * (Roll_rate_command + Pitch_rate_command - Yaw_rate_command) * 0.25f) / BATTERY_VOLTAGE;
+            d[2] = (Thrust_command + vk * (-Roll_rate_command - Pitch_rate_command - Yaw_rate_command) * 0.25f) / BATTERY_VOLTAGE;
+            d[3] = (Thrust_command + vk * (Roll_rate_command - Pitch_rate_command + Yaw_rate_command) * 0.25f) / BATTERY_VOLTAGE;
+        }
+        FrontRight_motor_duty = Duty_fr.update(d[0], Interval_time);
+        FrontLeft_motor_duty  = Duty_fl.update(d[1], Interval_time);
+        RearRight_motor_duty  = Duty_rr.update(d[2], Interval_time);
+        RearLeft_motor_duty   = Duty_rl.update(d[3], Interval_time);
 
         const float minimum_duty = 0.0f;
         const float maximum_duty = 0.95f;
