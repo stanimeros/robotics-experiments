@@ -49,3 +49,8 @@ the app's heartbeat stops, the battery is low, or it flies too high, and cuts th
 
 ## Credits
 Firmware based on [m5stack/M5StampFly](https://github.com/m5stack/M5StampFly) (MIT, Kouhei Ito and M5Stack).
+
+## License
+
+MIT, see [LICENSE](LICENSE). The firmware builds on M5Stack's StampFly firmware (MIT, see
+[`firmware/LICENSE`](firmware/LICENSE)), and `firmware/lib/bmi270` keeps Bosch Sensortec's license.
