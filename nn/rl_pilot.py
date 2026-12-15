@@ -40,6 +40,10 @@ TILT_I_TAU = 1.0       # s, tilt error integrals (off-centre weight, calibration
 HIST = int(__import__("os").environ.get("PILOT_HIST", 1))  # how many of its own past outputs the network sees
 N_OBS, N_ACT = 18 + 4 * HIST, 4
 YAW_I_TAU = 1.0        # s, heading error integral
+# Extra command-to-motor delay drawn per drone, in loops (sim3d.MAX_DELAY_LOOPS): 1 = the firmware applies the
+# network's output one loop late. Real wobble under h4 (flights 8-9: 153-188 deg/s) matches this sim at 9-12 ms;
+# the real PID (14 deg/s) matches it at 0. Up to 5 loops (15 ms) covers it with margin.
+DELAY = (1, 5)
 WOBBLE_W = float(__import__("os").environ.get("PILOT_WOBBLE_W", 1.0))  # wobble cost weight (h4 at 1: 27 deg/s vs PID 18)
 
 
@@ -166,6 +170,7 @@ def apply_issues(s, m, d, rng):
 class PilotEnv(VecEnv):
     def __init__(self, n=64, seed=0):
         self.s = S.Sim3D(n, seed, randomize=True, hits=False)
+        self.s.delay_range = DELAY
         self.c = Pilot(n, PERIOD / S.LOOP_HZ)
         self.rng = np.random.default_rng(seed + 1)
         self.difficulty = 0.0
@@ -244,6 +249,20 @@ class PilotEnv(VecEnv):
         return [seed] * self.num_envs
 
 
+class DelayRamp(BaseCallback):
+    """Extra delay ramps in from DELAY[0] to DELAY[1] over the first half (a network trained without it, like h4,
+    crashes at full delay at first)."""
+
+    def __init__(self, total):
+        super().__init__()
+        self.total = total
+
+    def _on_step(self):
+        hi = DELAY[0] + (DELAY[1] - DELAY[0]) * min(1.0, self.num_timesteps / (0.5 * self.total))
+        self.training_env.s.delay_range = (DELAY[0], int(round(hi)))
+        return True
+
+
 class Curriculum(BaseCallback):
     """Problems ramp in from 0 to full over the first 60% of training."""
 
@@ -271,7 +290,7 @@ class KeepBest(BaseCallback):
         p = self.model.policy
         layers = [m for m in p.mlp_extractor.policy_net if hasattr(m, "weight")] + [p.action_net]
         w = [(l.weight.detach().cpu().numpy(), l.bias.detach().cpu().numpy()) for l in layers]
-        r = [run("nn", w=w, **SCENARIOS[k]) for k in ("+ weak motor / sag / calibration / air", "+ hits")]
+        r = [run("nn", w=w, delay=DELAY, **SCENARIOS[k]) for k in ("+ weak motor / sag / calibration / air", "+ hits")]
         crashes = sum(x["crashes"] for x in r)
         score = crashes + sum(x["tilt"] + x["height"] / 2 + x["wobble"] / 5 for x in r)  # lower is better
         best = self.best is None or score < self.best
@@ -353,11 +372,11 @@ def train(steps, resume=None):
         kb = KeepBest(2_000_000, POLICY)
         kb.model, kb.num_timesteps, kb.next = model, 0, 0
         kb._on_step()  # baseline: the resumed network is saved first and must be beaten to be replaced
-        callbacks = [kb]
+        callbacks = [kb, DelayRamp(steps)]
     else:
         model = new_model(env)
         warm_start(model, env)
-        callbacks = [Curriculum(steps), KeepBest(2_000_000, POLICY)]
+        callbacks = [Curriculum(steps), DelayRamp(steps), KeepBest(2_000_000, POLICY)]
     model.learn(int(steps), callback=callbacks)
     print("best saved as", POLICY)
 
@@ -386,8 +405,10 @@ SCENARIOS = {
 }
 
 
-def run(ctl, n=128, seed=7, randomize=True, d=0.0, hits=False, seconds=EPISODE_S, w=None):
+def run(ctl, n=128, seed=7, randomize=True, d=0.0, hits=False, seconds=EPISODE_S, w=None, delay=(0, 0)):
     s = S.Sim3D(n, seed, randomize=randomize, hits=hits)
+    s.delay_range = delay
+    s.reset(np.ones(n, bool))
     m = np.ones(n, bool)
     apply_issues(s, m, d, np.random.default_rng(seed))
     s.pilot()
@@ -433,10 +454,16 @@ def run(ctl, n=128, seed=7, randomize=True, d=0.0, hits=False, seconds=EPISODE_S
 
 
 def compare():
+    for delay in ((0, 0), DELAY):
+        print(f"\n== extra delay {delay[0] / S.LOOP_HZ * 1000:.0f}-{delay[1] / S.LOOP_HZ * 1000:.0f} ms")
+        _compare(delay)
+
+
+def _compare(delay):
     print(f"{'':42s} {'tilt err':>9s} {'heading':>8s} {'height':>8s} {'follow':>7s} {'wobble':>9s} {'crashes':>8s}   (128 drones x 10 s)")
     for name, kw in SCENARIOS.items():
         for ctl in ("pid", "nn"):
-            r = run(ctl, **kw)
+            r = run(ctl, delay=delay, **kw)
             print(f"{name if ctl == 'pid' else '':38s} {ctl:4s} {r['tilt']:7.2f}deg {r['heading']:6.1f}deg "
                   f"{r['height']:6.1f}cm {100 * r['follow']:5.0f}% {r['wobble']:5.0f}deg/s {r['crashes']:8d}")
 

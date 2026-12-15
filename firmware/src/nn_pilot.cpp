@@ -19,6 +19,8 @@
 
 // Real control (fw 0.7.1): once per flight, right after the PID's climb, the network takes over and flies the app's
 // sticks until landing; the PID chain keeps running underneath and takes back over on any check in supervise().
+#define NN_REAL_CONTROL 1  // 0 = shadow only. h4 rocked at ~5 Hz on the real drone (flights 8-9, fw 0.7.1): the sim
+                           // reacted faster to sharp commands than the drone; retrain before setting this to 1
 #define NN_TAKEOVER_ALT_ERR 0.10f  // m: the climb is done once this close to the height target (and >= 0.3 m up)
 #define NN_TILT_MAX    25.0f  // deg: more -> PID
 #define NN_ALT_ERR_MAX 0.30f  // m from the height target -> PID
@@ -67,15 +69,18 @@ void nn_pilot_init(void) {
     float err = 0;
     for (int k = 0; k < NN_P_OUT; k++) err = fmaxf(err, fabsf(y[k] - NN_P_TEST_OUT[k]));
     Nn_ok = err < 1e-4f;
-    link_log(Nn_ok ? 'I' : 'E', "NN pilot (shadow, %s): self-test %s (max err %.6f)", NN_P_NAME,
+    link_log(Nn_ok ? 'I' : 'E', "NN pilot (%s): self-test %s (max err %.6f)", NN_P_NAME,
              Nn_ok ? "ok" : "FAILED", err);
 }
 
 static float tilt_now_deg(void) { return fmaxf(fabsf(Roll_angle), fabsf(Pitch_angle)) * (float)RAD_TO_DEG; }
 
-static void hand_back(char level, const char *why) {
+// The PID only takes off and lands (the pilot's rule): on trouble the network does not hand over, the drone lands
+static void stop(char level, const char *why, bool land) {
     Nn_active = 0;
-    link_log(level, "NN pilot -> PID: %s (after %.1f s)", why, (millis() - Active_since) / 1000.0f);
+    link_log(level, "NN pilot stopped: %s (after %.1f s)%s", why, (millis() - Active_since) / 1000.0f,
+             land ? " -> landing" : "");
+    if (land) mission_request("land");
 }
 
 // Every loop: take over when the climb is done, give back on the first sign of trouble
@@ -88,26 +93,28 @@ static void supervise(void) {
         for (int k = 0; k < 4; k++) pinned |= fabsf(Nn_out[k]) >= 0.99f;
         Sat_since = pinned ? (Sat_since ? Sat_since : now) : 0;
         if (Mode != FLIGHT_MODE)
-            hand_back('I', "landing");
+            stop('I', "landing", false);
         else if (tilt > NN_TILT_MAX)
-            hand_back('W', "tilt over 25 deg");
+            stop('W', "tilt over 25 deg", true);
         else if (aerr > NN_ALT_ERR_MAX)
-            hand_back('W', "height 0.3 m off target");
+            stop('W', "height 0.3 m off target", true);
         else if (!tof_fresh(300))
-            hand_back('W', "height sensor silent");
+            stop('W', "height sensor silent", true);
         else if (Sat_since && now - Sat_since > NN_SAT_MS)
-            hand_back('W', "an output pinned at its limit");
+            stop('W', "an output pinned at its limit", true);
         return;
     }
     // Right after the PID's climb, whatever the sticks do (the pilot keeps flying from the app)
-    const bool climbed = Nn_ok && !Nn_used && Mode == FLIGHT_MODE && Clearance >= 0.3f && aerr < NN_TAKEOVER_ALT_ERR &&
-                         tilt < 10.0f && tof_fresh(300);
+    const bool climbed = NN_REAL_CONTROL && Nn_ok && !Nn_used && Mode == FLIGHT_MODE && Clearance >= 0.3f && aerr < NN_TAKEOVER_ALT_ERR &&
+                         tilt < 10.0f && tof_fresh(300) &&
+                         fabsf(Nn_out[0]) < 0.5f;  // not while it wants full thrust: flights 8-9 took over at +1.0
+                                                   // (the PID climbs slower than it would) and shot up 0.4 m
     if (climbed) {
         Nn_active = 1;
         Nn_used   = true;
         Active_since = now;
         Sat_since    = 0;
-        link_log('I', "NN pilot in control (%s), PID standing by", NN_P_NAME);
+        link_log('I', "NN pilot in control (%s), until landing", NN_P_NAME);
     }
 }
 

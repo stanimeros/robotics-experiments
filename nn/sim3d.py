@@ -35,6 +35,11 @@ YAW_TURN_RATE, YAW_HOLD_KP, YAW_HOLD_MAX = np.radians(90), 2.0, np.radians(60)
 MAX_TILT_REF = np.radians(30)
 sim.DT = 1 / LOOP_HZ  # sim.Sim's pilot timers and sim.FirmwarePID run once per (real-rate) loop here
 TILT_CRASH = np.radians(60)     # mission.cpp kills the motors past this
+# Extra delay between a command and the motors, in loops, beyond the one loop above. 0 for the PID (it matches the
+# black box without it). The pilot network needs it: on the real drone (fw 0.7.1, flights 8-9) h4 rocked at ~5 Hz,
+# +-10 deg within 0.7 s, which this sim reproduces with 12-18 ms extra (its output is applied a loop late, plus ESC,
+# IMU and attitude filter delays the PID never showed). Training draws each drone's delay and motor lag at random.
+MAX_DELAY_LOOPS = 12
 
 
 def stick_tilt_ref(x):
@@ -60,6 +65,8 @@ class Sim3D(sim.Sim):
             self.u4 = np.zeros((n, 4))
             self.duty_prev = np.zeros((n, 4))
             self.rot_noise = np.zeros((n, 3))
+            self.delay = np.zeros(n, int)
+            self.dbuf = np.zeros((n, MAX_DELAY_LOOPS + 1, 4))
         super().reset(m)
         k = m.sum()
         for a in ("roll pitch yaw p q r p_m q_m r_m roll_m pitch_m yaw_m stick_x stick_y stick_r u v off_r off_p".split()):
@@ -77,7 +84,13 @@ class Sim3D(sim.Sim):
         self.bias_r[m] = self._u(-1, 1, m, 0)
         self.k_mot[m] = self.rng.uniform(0.94, 1.06, (k, 4)) if self.randomize else 1.0
         self.rot_tau[m] = self._u(0.015, 0.04, m, 0.025)  # motor lag for the differences (fitted ~20 ms + delay)
+        # delay_range = (lo, hi) loops of extra delay, set by whoever runs the sim (default none); slow motors with it
+        lo, hi = getattr(self, "delay_range", (0, 0))
+        self.delay[m] = self.rng.integers(lo, hi + 1, k)
+        if hi > 0:
+            self.rot_tau[m] = self.rng.uniform(0.015, 0.05, k)
         d0 = hover_duty(self.v_oc[m])
+        self.dbuf[m] = d0[:, None, None]
         self.u4[m] = (d0 * self.v_oc[m])[:, None]
         self.duty_prev[m] = d0[:, None]
         self.rot_noise[m] = 0
@@ -110,7 +123,10 @@ class Sim3D(sim.Sim):
         """One control loop with the four commanded motor duties (n x 4, order FR, FL, RR, RL)."""
         h = 1 / self.loop_hz / SUB
         v = self.vbat(duty4.mean(1))
-        tgt = self.duty_prev * v[:, None]  # one loop of delay
+        # one loop of delay, plus self.delay extra loops per drone
+        self.dbuf = np.roll(self.dbuf, 1, axis=1)
+        self.dbuf[:, 0] = self.duty_prev
+        tgt = self.dbuf[np.arange(self.n), self.delay] * v[:, None]
         self.duty_prev = duty4.copy()
         crashed = np.zeros(self.n, bool)
         for _ in range(SUB):
