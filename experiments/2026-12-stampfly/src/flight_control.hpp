@@ -77,6 +77,8 @@ void set_duty_rl(float duty);
 
 // グローバル変数
 extern volatile uint8_t Mode;
+extern volatile float Hover_scale;  // learned hover thrust / maker model, see flight_control.cpp
+bool hover_scale_save(void);       // to flash; call only when parked
 extern volatile uint8_t Loop_flag;
 extern float Control_period;
 extern volatile float Elapsed_time;

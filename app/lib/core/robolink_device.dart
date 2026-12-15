@@ -31,19 +31,20 @@ abstract class RoboLinkDevice extends ChangeNotifier {
   Future<void> connect();
   Future<void> close();
 
-  /// Manual sticks, each -1..1: x right, y forward, z up. Sent with every heartbeat.
-  double stickX = 0, stickY = 0, stickZ = 0;
+  /// Manual sticks, each -1..1: x right, y forward, z up, r turn right. Sent with every heartbeat.
+  double stickX = 0, stickY = 0, stickZ = 0, stickR = 0;
 
-  void setSticks({double? x, double? y, double? z}) {
+  void setSticks({double? x, double? y, double? z, double? r}) {
     stickX = (x ?? stickX).clamp(-1, 1);
     stickY = (y ?? stickY).clamp(-1, 1);
     stickZ = (z ?? stickZ).clamp(-1, 1);
+    stickR = (r ?? stickR).clamp(-1, 1);
   }
 
   /// What the heartbeat carries: the sticks if the device takes them, else a plain `hb`.
   @protected
   String get heartbeatText => manifest?.sticks == true
-      ? 's:${stickX.toStringAsFixed(2)},${stickY.toStringAsFixed(2)},${stickZ.toStringAsFixed(2)}'
+      ? 's:${stickX.toStringAsFixed(2)},${stickY.toStringAsFixed(2)},${stickZ.toStringAsFixed(2)},${stickR.toStringAsFixed(2)}'
       : 'hb';
 
   /// Send a raw command (see the protocol doc).

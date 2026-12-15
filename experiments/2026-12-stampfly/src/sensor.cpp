@@ -27,6 +27,7 @@
 #include "imu.hpp"
 #include "tof.hpp"
 #include "flight_control.hpp"
+#include "rc.hpp"
 
 Madgwick Drone_ahrs;
 Alt_kalman EstimatedAltitude;
@@ -62,6 +63,17 @@ volatile int16_t Front_mm      = 9999;
 volatile float Trim_roll = 0.0f, Trim_pitch = 0.0f;  // level trim in rad, set by mission.cpp calibration  // front distance for obstacle stop, 9999 = nothing seen
 volatile float Altitude        = 0.0f;
 volatile float Altitude2       = 0.0f;
+volatile float Clearance       = 0.0f;  // real distance to whatever is below (m), furniture included
+
+// Room height, not distance to whatever is below. The bottom ToF only measures the distance straight down, so
+// over a bed the drone held 1 m above the mattress and climbed on its own (black box flight 14). A real climb
+// changes the reading by 2-3 cm per sample (30 Hz); an edge changes it by tens of cm in one sample. A jump
+// bigger than TERRAIN_STEP_MM is an object below, not a climb: it goes into Terrain_offset_mm and the height
+// stays continuous. Landing and touchdown use Clearance instead, so it still lands on top of the bed.
+#define TERRAIN_STEP_MM     80
+#define TERRAIN_TRUST_MM    1150  // above this the ToF is near its ~1.25 m limit and jumps are not trusted
+#define TERRAIN_OFFSET_MAX  1000
+static int16_t Terrain_offset_mm = 0;
 volatile float Alt_velocity    = 0.0f;
 volatile float Az              = 0.0;
 volatile float Az_bias         = 0.0;
@@ -322,13 +334,28 @@ float sensor_read(void) {
                     old_range[1]    = Range;
                 }
 
+                // Terrain steps (see TERRAIN_STEP_MM)
+                static int16_t last_range = -1;
+                const bool airborne = Mode == FLIGHT_MODE || Mode == AUTO_LANDING_MODE;
+                if (!airborne) {
+                    Terrain_offset_mm = 0;
+                } else if (last_range > 0 && Range < TERRAIN_TRUST_MM && last_range < TERRAIN_TRUST_MM) {
+                    const int16_t step = Range - last_range;
+                    if (abs(step) > TERRAIN_STEP_MM) {
+                        Terrain_offset_mm = constrain(Terrain_offset_mm - step, -TERRAIN_OFFSET_MAX, TERRAIN_OFFSET_MAX);
+                        link_log('I', "%s below: %+.2f m, height kept", step < 0 ? "object" : "edge", -step / 1000.0f);
+                    }
+                }
+                last_range = Range;
+
                 // USBSerial.printf("%9.6f, %9.6f, %9.6f, %9.6f, %9.6f\r\n",Elapsed_time,Altitude/1000.0,  Altitude2,
                 // Alt_velocity,-(Accel_z_raw - Accel_z_offset)*9.81/(-Accel_z_offset));
             }
         } else
             dcnt++;
 
-        Altitude = alt_filter.update((float)Range / 1000.0, Interval_time);
+        Clearance = (float)Range / 1000.0f;
+        Altitude  = alt_filter.update((float)(Range + Terrain_offset_mm) / 1000.0f, Interval_time);
         if (first_flag == 1)
             EstimatedAltitude.update(Altitude, Az, Interval_time);
         else

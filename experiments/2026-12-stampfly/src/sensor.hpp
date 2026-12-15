@@ -77,7 +77,8 @@ extern volatile float Accel_z_d;
 extern volatile int16_t RawRange;
 extern volatile int16_t Range;
 extern volatile float Altitude;
-extern volatile float Altitude2;
+extern volatile float Altitude2;   // room height (furniture steps removed), what the height hold uses
+extern volatile float Clearance;   // real distance to whatever is below; touchdown and landing use this
 extern volatile float Alt_velocity;
 extern volatile uint8_t Alt_control_ok;
 extern volatile float Voltage;

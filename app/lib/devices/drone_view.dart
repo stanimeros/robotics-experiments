@@ -1,4 +1,5 @@
-// Controller for drones: status, altitude, battery, drag pad + up/down, hop / land / kill.
+// Controller for drones, in landscape: status + numbers across the top; drag pad | hop / land / kill | turn, up/down.
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../core/robolink_device.dart';
@@ -6,78 +7,75 @@ import '../ui/theme.dart';
 import '../ui/widgets.dart';
 import 'common.dart';
 
-class DroneView extends StatelessWidget {
+class DroneView extends StatefulWidget {
   const DroneView({super.key, required this.device});
   final RoboLinkDevice device;
 
   @override
+  State<DroneView> createState() => _DroneViewState();
+}
+
+class _DroneViewState extends State<DroneView> {
+  // Flying is landscape, like a game controller: drag pad under the left thumb, turn and up/down under the right.
+  // The rest of the app stays portrait (main.dart).
+  @override
+  void initState() {
+    super.initState();
+    SystemChrome.setPreferredOrientations([DeviceOrientation.landscapeLeft, DeviceOrientation.landscapeRight]);
+  }
+
+  @override
+  void dispose() {
+    SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final d = device;
+    final d = widget.device;
     final connected = d.state == LinkState.connected && d.live;
     final mode = d.telemetry['mode'] ?? '';
-    final killed = d.events.firstOrNull?.text.startsWith('KILL') == true &&
+    final killed =
+        d.events.firstOrNull?.text.startsWith('KILL') == true &&
         DateTime.now().difference(d.events.first.time) < const Duration(seconds: 3);
     // Hop spins up for about 2.5 s before it leaves the ground
     final takingOff = mode == 'FLY' && (d.num('alt') ?? 0) < 0.1 && (d.num('ft') ?? 0) < 4;
     final (status, color) = takingOff ? ('TAKING OFF', Hud.cyan) : _status(mode, killed, connected);
     final flying = connected && mode == 'FLY';
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        HudPanel(
-          accent: color,
-          padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 18),
-          child: Column(
-            children: [
-              Text('STATUS', style: Hud.label()),
-              const SizedBox(height: 6),
-              Text(status, style: Hud.value(size: 28, color: color).copyWith(letterSpacing: 6)),
-              if (mode == 'FLY' || mode == 'LAND')
-                Text('${d.num('ft')?.toStringAsFixed(1) ?? '0.0'} s', style: Hud.value(size: 13, color: Hud.dim)),
-            ],
-          ),
-        ),
-        const SizedBox(height: 12),
-        HudPanel(
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Readout(label: 'Altitude', value: d.num('alt')?.toStringAsFixed(2) ?? '—', unit: 'm'),
-              Readout(label: 'Target', value: d.num('ref')?.toStringAsFixed(2) ?? '—', unit: 'm'),
-              Readout(label: 'Battery', value: d.num('bat')?.toStringAsFixed(2) ?? '—', unit: 'V'),
-              _front(d.num('front')),
-            ],
-          ),
-        ),
-        const Spacer(),
-        EventTicker(device: d),
-        const SizedBox(height: 8),
-
-        // Manual control: drag pad steers, up/down moves the target height
-        Row(
-          children: [
-            DragPad(enabled: flying, onChanged: (x, y) => d.setSticks(x: x, y: y)),
-            const Spacer(),
-            Column(
+    // Top bar, full width: status, then the numbers
+    final topBar = HudPanel(
+      accent: color,
+      padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 18),
+      child: Row(
+        children: [
+          SizedBox(
+            width: 190,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                PressButton(
-                  icon: Icons.keyboard_arrow_up,
-                  enabled: flying,
-                  onChanged: (on) => d.setSticks(z: on ? 1 : 0),
-                ),
-                const SizedBox(height: 12),
-                PressButton(
-                  icon: Icons.keyboard_arrow_down,
-                  enabled: flying,
-                  onChanged: (on) => d.setSticks(z: on ? -1 : 0),
-                ),
+                Text(status, style: Hud.value(size: 20, color: color).copyWith(letterSpacing: 4)),
+                if (mode == 'FLY' || mode == 'LAND')
+                  Text('${d.num('ft')?.toStringAsFixed(1) ?? '0.0'} s', style: Hud.value(size: 12, color: Hud.dim)),
               ],
             ),
-          ],
-        ),
-        const SizedBox(height: 16),
-
+          ),
+          Expanded(
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceAround,
+              children: [
+                Readout(label: 'Altitude', value: d.num('alt')?.toStringAsFixed(2) ?? '—', unit: 'm'),
+                Readout(label: 'Target', value: d.num('ref')?.toStringAsFixed(2) ?? '—', unit: 'm'),
+                Readout(label: 'Battery', value: d.num('bat')?.toStringAsFixed(2) ?? '—', unit: 'V'),
+                _front(d.num('front')),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+    final buttons = Column(
+      children: [
         Row(
           children: [
             Expanded(
@@ -85,27 +83,82 @@ class DroneView extends StatelessWidget {
                 label: 'Hop',
                 icon: Icons.flight_takeoff,
                 color: Hud.cyan,
+                height: 48,
                 onPressed: connected && mode == 'PARK' ? () => d.control('takeoff') : null,
               ),
             ),
-            const SizedBox(width: 12),
+            const SizedBox(width: 10),
             Expanded(
               child: GlowButton(
                 label: 'Land',
                 icon: Icons.flight_land,
                 color: Hud.amber,
+                height: 48,
                 onPressed: flying ? () => d.control('land') : null,
               ),
             ),
           ],
         ),
-        const SizedBox(height: 12),
+        const SizedBox(height: 8),
         HoldButton(
           label: 'Kill',
           color: Hud.red,
+          height: 48,
           onConfirmed: d.state == LinkState.connected ? () => d.control('kill') : null,
         ),
       ],
+    );
+    Widget pair(IconData a, IconData b, void Function(double) set) => Column(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        PressButton(icon: a, enabled: flying, onChanged: (on) => set(on ? 1 : 0)),
+        const SizedBox(height: 12),
+        PressButton(icon: b, enabled: flying, onChanged: (on) => set(on ? -1 : 0)),
+      ],
+    );
+
+    return LayoutBuilder(
+      // While the phone is still turning the screen is briefly portrait: draw nothing instead of an overflow
+      builder: (context, box) => box.maxWidth < box.maxHeight
+          ? const SizedBox.shrink()
+          : Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                topBar,
+                const SizedBox(height: 8),
+                Expanded(
+                  child: Row(
+                    children: [
+                      // Left thumb: drag pad
+                      Center(
+                        child: DragPad(
+                          size: 170,
+                          enabled: flying,
+                          onChanged: (x, y) => d.setSticks(x: x, y: y),
+                        ),
+                      ),
+                      const SizedBox(width: 24),
+                      // Middle: hop / land / kill
+                      Expanded(
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            EventTicker(device: d),
+                            const SizedBox(height: 8),
+                            buttons,
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 24),
+                      // Right thumb: turn (top right, bottom left), up/down moves the target height
+                      pair(Icons.rotate_right, Icons.rotate_left, (v) => d.setSticks(r: v)),
+                      const SizedBox(width: 12),
+                      pair(Icons.keyboard_arrow_up, Icons.keyboard_arrow_down, (v) => d.setSticks(z: v)),
+                    ],
+                  ),
+                ),
+              ],
+            ),
     );
   }
 

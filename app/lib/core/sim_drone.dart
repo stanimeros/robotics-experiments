@@ -1,6 +1,6 @@
 // A fake drone for testing the UI without hardware (works in the iOS Simulator).
 // Mirrors the firmware's mission logic (experiments/2026-12-stampfly/src/mission.cpp):
-// CAL -> PARK; takeoff -> FLY, climb to 0.40 m, hover 5 s -> LAND -> PARK; kill -> PARK at once.
+// CAL -> PARK; takeoff -> FLY, climb to 0.50 m, hover 15 s -> LAND -> PARK; kill -> PARK at once.
 // Any stick input turns the hop timer off (60 s limit instead); up/down moves the target height.
 // A wall stands 1.5 m ahead of the takeoff spot, to try the obstacle stop (forward blocked under 0.40 m).
 import 'dart:async';
@@ -12,12 +12,12 @@ import 'robolink_device.dart';
 class SimulatedDrone extends RoboLinkDevice {
   SimulatedDrone() : super(name: 'SIM-Drone');
 
-  static const _climbS = 3.0, _hoverS = 5.0, _rate = 0.15, _manualMaxS = 60.0;
+  static const _climbS = 3.0, _hoverS = 15.0, _rate = 0.15, _manualMaxS = 60.0;
 
   Timer? _loop;
   final _rnd = math.Random();
   String _mode = 'CAL';
-  double _alt = 0.02, _ref = 0.40, _bat = 4.10, _yaw = 0, _modeTime = 0, _flightTime = 0;
+  double _alt = 0.02, _ref = 0.50, _bat = 4.10, _yaw = 0, _modeTime = 0, _flightTime = 0;
   bool _manual = false, _blocked = false;
   double _pos = 0; // metres forward from takeoff
 
@@ -50,9 +50,9 @@ class SimulatedDrone extends RoboLinkDevice {
       case 'PREP': // calibration before a hop, about 3.5 s
         if (_modeTime > 3.5) {
           _log('I', 'calibrated: level trim roll 0.4, pitch -0.7 deg');
-          _log('I', 'takeoff: hop to 0.40 m, hover 5 s');
+          _log('I', 'takeoff: hop to 0.50 m, hover 15 s');
           _flightTime = 0;
-          _ref = 0.40;
+          _ref = 0.50;
           _manual = false;
           _pos = 0;
           _blocked = false;

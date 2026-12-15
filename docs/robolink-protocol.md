@@ -45,5 +45,5 @@ Advertised name: `<Type>-<last 4 hex of MAC>`, e.g. `StampFly-1A2B`.
 |---|---|
 | `hb` | Heartbeat. Any command also counts as one |
 | `c:<id>` | Run control `<id>` from the manifest, e.g. `c:land` |
-| `s:<x>,<y>,<z>` | Manual sticks, each -1..1: x right, y forward, z up. Only if the manifest has `"sticks": true`. Sent instead of `hb`, so it is also the heartbeat |
+| `s:<x>,<y>,<z>[,<r>]` | Manual sticks, each -1..1: x right, y forward, z up, r turn right (optional, 0 if missing). Only if the manifest has `"sticks": true`. Sent instead of `hb`, so it is also the heartbeat |
 | `p:<key>=<value>` | Set param, e.g. `p:alt=0.4` |

@@ -28,6 +28,8 @@
 #define CEILING_M          1.2f
 #define MIN_TAKEOFF_VOLT   3.7f
 #define ALT_REF_CAP        1.0f
+#define TOUCHDOWN_M        0.12f  // pilot going down and this close to whatever is below -> land on it
+#define TOUCHDOWN_LOOPS    100    // for 0.25 s
 #define MANUAL_MAX_MS      60000
 #define FRONT_STOP_MM      400
 #define FRONT_BACKOFF_MM   250
@@ -45,8 +47,8 @@ void motor_stop(void);
 extern uint16_t OffsetCounter;
 
 static volatile uint8_t Request  = REQ_NONE;
-static volatile float P_alt      = 0.40f;
-static volatile float P_hover    = 5.0f;
+static volatile float P_alt      = 0.50f;
+static volatile float P_hover    = 15.0f;  // untouched hop hovers this long, then lands. Any control = manual (60 s cap)
 static uint32_t Flight_start_ms  = 0;
 static uint8_t Last_mode         = 255;
 static volatile bool Manual      = false;
@@ -69,6 +71,14 @@ static const char *mode_name(uint8_t m) {
 
 static float tilt_deg(void) {
     return fmaxf(fabsf(Roll_angle), fabsf(Pitch_angle)) * (float)RAD_TO_DEG;
+}
+
+// Pilot is taking it down (target below the drone) and it is about to touch the floor, a bed or a table
+static bool touchdown(void) {
+    static uint16_t count = 0;
+    const bool going_down = Alt_ref < Altitude2 - 0.05f && millis() - Flight_start_ms > CLIMB_MS;
+    count = (going_down && Clearance < TOUCHDOWN_M) ? count + 1 : 0;
+    return count >= TOUCHDOWN_LOOPS;
 }
 
 static void kill(const char *reason) {
@@ -199,6 +209,8 @@ void mission_update(void) {
             land("flight time limit");
         else if (Altitude2 > CEILING_M)
             land("above ceiling");
+        else if (touchdown())
+            land("touched down");
         else if (Under_voltage_flag >= UNDER_VOLTAGE_COUNT)
             land("battery low");
     } else if (req == REQ_TAKEOFF) {
@@ -249,6 +261,10 @@ void mission_update(void) {
             link_log('E', "motors cut: jolt over 2 g (stock over-G protection)");
         link_log('I', "mode %s -> %s (alt %.2f m, bat %.2f V)", Last_mode == 255 ? "-" : mode_name(Last_mode),
                  mode_name(Mode), (float)Altitude2, (float)Voltage);
+        if (Mode == PARKING_MODE && (Last_mode == FLIGHT_MODE || Last_mode == AUTO_LANDING_MODE)) {
+            const bool saved = hover_scale_save();
+            link_log('I', "hover thrust learned: %.0f%% of model%s", (float)Hover_scale * 100.0f, saved ? " (saved)" : "");
+        }
         Last_mode = Mode;
     }
 }

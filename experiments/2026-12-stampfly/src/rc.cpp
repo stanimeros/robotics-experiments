@@ -44,7 +44,7 @@
 
 #define LINK_TIMEOUT_MS 500  // no heartbeat for this long = link lost = auto land
 
-// Manual sticks "s:x,y,z", each -1..1 (x right, y forward, z up).
+// Manual sticks "s:x,y,z[,r]", each -1..1 (x right, y forward, z up, r turn right; r optional).
 // Stick feel: the one knob. The flight code tilts 36 deg at Stick = 1, so 0.32 asks for 11.5 deg at full
 // stick and 3.6 deg at half (expo: half the curve is cubic, so small inputs stay gentle). The drone reaches
 // about 60% of that while moving. Raise for harder, lower for softer.
@@ -99,19 +99,21 @@ static void handle_command(const std::string &cmd) {
     Last_heartbeat_ms = millis();
     if (cmd == "hb") return;
     if (cmd.rfind("s:", 0) == 0) {
-        float x = 0, y = 0, z = 0;
-        if (sscanf(cmd.c_str() + 2, "%f,%f,%f", &x, &y, &z) != 3) return;
+        float x = 0, y = 0, z = 0, r = 0;
+        if (sscanf(cmd.c_str() + 2, "%f,%f,%f,%f", &x, &y, &z, &r) < 3) return;
         x = constrain(x, -1.0f, 1.0f);
         y = constrain(y, -1.0f, 1.0f);
         z = constrain(z, -1.0f, 1.0f);
-        if (Mode != FLIGHT_MODE) x = y = z = 0;  // sticks only act while flying
+        r = constrain(r, -1.0f, 1.0f);
+        if (Mode != FLIGHT_MODE) x = y = z = r = 0;  // sticks only act while flying
         Stick_input[0] = x;
         Stick_input[1] = y;
         Stick_input[2] = z;
         Stick[AILERON]  = STICK_ROLL_SIGN * STICK_TILT_SCALE * ((1 - STICK_EXPO) * x + STICK_EXPO * x * x * x);
         Stick[ELEVATOR] = STICK_PITCH_SIGN * STICK_TILT_SCALE * ((1 - STICK_EXPO) * y + STICK_EXPO * y * y * y);
         Stick[THROTTLE] = STICK_CLIMB_SCALE * z;
-        if (x != 0 || y != 0 || z != 0) mission_manual_input();
+        Stick[RUDDER]   = STICK_YAW_SIGN * r;
+        if (x != 0 || y != 0 || z != 0 || r != 0) mission_manual_input();
         return;
     }
     if (cmd.rfind("c:", 0) == 0) {

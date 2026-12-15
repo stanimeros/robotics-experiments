@@ -48,6 +48,7 @@
 #include "mission.hpp"
 #include "ota.hpp"
 #include "blackbox.hpp"
+#include <Preferences.h>
 
 // モータPWM出力Pinのアサイン
 // Motor PWM Pin
@@ -104,15 +105,19 @@ const float Pitch_angle_td  = 0.04f;
 const float Pitch_angle_eta = 0.125f;
 
 // Altitude control PID gain
-// alt_kp turns height error into a climb/sink speed: 0.8 = 18 cm low asks for 0.14 m/s back up.
+// alt_kp turns height error into a climb/sink speed: 0.6 = 18 cm low asks for 0.11 m/s back up.
 // Stock 0.38 asked for only 7 cm/s, so the drone sank and took 2 s to recover (black box 2026-12-14).
-const float alt_kp     = 0.8f;
+const float alt_kp     = 0.6f;   // was 0.8: height bobbed +-20 cm every ~2.5 s (black box 2026-12-15)
 const float alt_ti     = 10.0f;  // 200.0//soso 10.0
 const float alt_td     = 0.5f;   // 0.5//soso 0.5
 const float alt_eta    = 0.125f;
 const float alt_period = 0.0333;
 
-const float z_dot_kp  = 0.12f;  // stock 0.08; see voltage_scale(). Lower it if the height bobs
+#define YAW_TURN_RATE     (90.0f * PI / 180.0f)  // rad/s at full turn button
+#define YAW_HOLD_KP       2.0f                   // 10 deg off -> turns back at 20 deg/s
+#define YAW_HOLD_MAX_RATE (60.0f * PI / 180.0f)
+
+const float z_dot_kp  = 0.08f;  // stock; 0.12 bobbed. See voltage_scale()
 const float z_dot_ti  = 0.95f;  // 500.0//soso 0.95
 const float z_dot_td  = 0.08f;  // 0.15//1.0//soso 0.08
 const float z_dot_eta = 0.125f;
@@ -220,6 +225,7 @@ uint8_t last_ahrs_reset_flag = 0;
 // Function declaration
 void init_pwm();
 void control_init();
+static void hover_scale_load(void);
 void variable_init(void);
 void get_command(void);
 void angle_control(void);
@@ -583,6 +589,7 @@ uint8_t judge_mode_change(void) {
 //  p_pid.set_parameter(2.5, 10.0, 0.45, 0.01, 0.001);
 
 void control_init(void) {
+    hover_scale_load();
     // Rate control
     p_pid.set_parameter(Roll_rate_kp, Roll_rate_ti, Roll_rate_td, Roll_rate_eta,
                         Control_period);  // Roll rate control gain
@@ -625,6 +632,41 @@ static float voltage_scale(void) {
 
 float get_trim_duty(float voltage) {
     return -0.2448f * voltage + 1.5892f;
+}
+
+// Hover thrust learning. get_trim_duty() is the maker's model; this drone hovered on 96-99% of it
+// (black box flights 8-12), so every takeoff ramped to too much thrust and overshot 0.4 -> 0.63 m.
+// While hovering steadily the drone measures what it really needs (rate_control) and corrects the model.
+// Saved in flash after each landing and loaded at boot, so even the first takeoff on a fresh battery
+// starts right. Also follows a bent prop or a heavier battery.
+volatile float Hover_scale = 1.0f;     // real hover thrust / get_trim_duty()
+static uint32_t Hover_learn_loops = 0; // steady-hover loops since the last save
+#define HOVER_LEARN_RATE  0.0005f      // per 400 Hz loop: settles in about 5 s of steady hover
+#define HOVER_SCALE_MIN   0.85f
+#define HOVER_SCALE_MAX   1.15f
+
+static float hover_duty(float voltage) {
+    return get_trim_duty(voltage) * Hover_scale;
+}
+
+static void hover_scale_load(void) {
+    Preferences prefs;
+    if (!prefs.begin("stampfly", false)) return;
+    const float v = prefs.getFloat("hover", 1.0f);
+    prefs.end();
+    if (v >= HOVER_SCALE_MIN && v <= HOVER_SCALE_MAX) Hover_scale = v;
+}
+
+// Called once the drone is parked (motors off): a flash write takes a few ms.
+// Saves only if this flight had at least 2 s of steady hover to learn from. Returns true if saved.
+bool hover_scale_save(void) {
+    if (Hover_learn_loops < 800) return false;
+    Hover_learn_loops = 0;
+    Preferences prefs;
+    if (!prefs.begin("stampfly", false)) return false;
+    prefs.putFloat("hover", Hover_scale);
+    prefs.end();
+    return true;
 }
 
 float get_rate_ref(float x) {
@@ -675,14 +717,14 @@ void get_command(void) {
         Alt_flag = 1;
         if (Auto_takeoff_counter < 500) {
             Thrust0 = (float)Auto_takeoff_counter / 1000.0;
-            if (Thrust0 > get_trim_duty(3.8)) Thrust0 = get_trim_duty(3.8);
+            if (Thrust0 > hover_duty(3.8)) Thrust0 = hover_duty(3.8);
             Auto_takeoff_counter++;
         } else if (Auto_takeoff_counter < 1000) {
             Thrust0 = (float)Auto_takeoff_counter / 1000.0;
-            if (Thrust0 > get_trim_duty(Voltage)) Thrust0 = get_trim_duty(Voltage);
+            if (Thrust0 > hover_duty(Voltage)) Thrust0 = hover_duty(Voltage);
             Auto_takeoff_counter++;
         } else
-            Thrust0 = get_trim_duty(Voltage);
+            Thrust0 = hover_duty(Voltage);
 
         // Get Altitude ref
         if ((-0.2 < thlo) && (thlo < 0.2)) thlo = 0.0f;  // 不感帯
@@ -714,8 +756,19 @@ void get_command(void) {
     Yaw_angle_command = Stick[RUDDER];
     if (Yaw_angle_command < -1.0f) Yaw_angle_command = -1.0f;
     if (Yaw_angle_command > 1.0f) Yaw_angle_command = 1.0f;
-    // Yaw control
-    Yaw_rate_reference = 2.0f * PI * (Yaw_angle_command - Rudder_center);
+    // Yaw control: heading hold. The turn buttons (Stick[RUDDER]) turn at YAW_TURN_RATE; released, the nose
+    // locks on where it points and a bump gets turned back. Stock only damped the turn rate, so the nose
+    // wandered +-10 deg (black box flight 12). Gyro-only heading: drifts a few deg per minute.
+    static float yaw_hold = 0.0f;
+    if (Yaw_angle_command != 0.0f || Thrust_command / BATTERY_VOLTAGE < Motor_on_duty_threshold) {
+        yaw_hold           = Yaw_angle;
+        Yaw_rate_reference = YAW_TURN_RATE * Yaw_angle_command;
+    } else {
+        float yaw_err = yaw_hold - Yaw_angle;
+        while (yaw_err > PI) yaw_err -= 2.0f * PI;
+        while (yaw_err < -PI) yaw_err += 2.0f * PI;
+        Yaw_rate_reference = constrain(YAW_HOLD_KP * yaw_err, -YAW_HOLD_MAX_RATE, YAW_HOLD_MAX_RATE);
+    }
 
     // flip button check
     if (Flip_flag == 0 /*&& Throttle_control_mode == 0*/) {
@@ -822,17 +875,17 @@ uint8_t auto_landing(void) {
         Landing_state = 1;
         counter       = 0;
         for (uint8_t i = 0; i < 10; i++) old_alt[i] = Altitude2;
-        Thrust0 = get_trim_duty(Voltage);
+        Thrust0 = hover_duty(Voltage);
     }
     if (old_alt[9] >= Altitude2)  // もし降下しなかったら、スロットル更に下げる
     {
         Thrust0 = Thrust0 * 0.9999;
     }
-    if (Altitude2 < 0.15)  // 地面効果で降りなかった場合対策
+    if (Clearance < 0.15)  // 地面効果で降りなかった場合対策 (Clearance: also lands on top of a bed)
     {
         Thrust0 = Thrust0 * 0.999;
     }
-    if (Altitude2 < 0.1) {
+    if (Clearance < 0.1) {
         flag          = 1;
         Landing_state = 0;
     } else
@@ -904,12 +957,24 @@ void rate_control(void) {
                 (Thrust0 + vk * z_dot_pid.update(z_dot_err, Interval_time)) * BATTERY_VOLTAGE, Interval_time);
             if (Thrust_command / BATTERY_VOLTAGE > Thrust0 * 1.15f) Thrust_command = BATTERY_VOLTAGE * Thrust0 * 1.15f;
             if (Thrust_command / BATTERY_VOLTAGE < Thrust0 * 0.85f) Thrust_command = BATTERY_VOLTAGE * Thrust0 * 0.85f;
+
+            // Learn the hover thrust: only in a steady hover (at the target, not climbing, no sticks)
+            if (Mode == FLIGHT_MODE && Auto_takeoff_counter >= 1000 && Altitude2 > 0.2f &&
+                fabsf(Alt_velocity) < 0.1f && fabsf(Alt_ref - Altitude2) < 0.1f && Stick_input[0] == 0.0f &&
+                Stick_input[1] == 0.0f && Stick_input[2] == 0.0f) {
+                const float ratio = Thrust_command / BATTERY_VOLTAGE / get_trim_duty(Voltage);
+                Hover_scale       = constrain(Hover_scale + HOVER_LEARN_RATE * (ratio - Hover_scale),
+                                              HOVER_SCALE_MIN, HOVER_SCALE_MAX);
+                Hover_learn_loops++;
+            }
         } else if (Mode == AUTO_LANDING_MODE) {
             z_dot_err      = -0.15 - Alt_velocity;
             Thrust_command = Thrust_filtered.update(
                 (Thrust0 + vk * z_dot_pid.update(z_dot_err, Interval_time)) * BATTERY_VOLTAGE, Interval_time);
-            // if (Thrust_command/BATTERY_VOLTAGE > Thrust0*1.1f ) Thrust_command = BATTERY_VOLTAGE*Thrust0*1.1f;
-            // if (Thrust_command/BATTERY_VOLTAGE < Thrust0*0.9f ) Thrust_command = BATTERY_VOLTAGE*Thrust0*0.9f;
+            // Same clamp as in flight: a jump in the height reading made a huge velocity
+            // spike and cut all four motors mid-air (black box flights 10 and 11, 2026-12-15)
+            if (Thrust_command / BATTERY_VOLTAGE > Thrust0 * 1.15f) Thrust_command = BATTERY_VOLTAGE * Thrust0 * 1.15f;
+            if (Thrust_command / BATTERY_VOLTAGE < Thrust0 * 0.85f) Thrust_command = BATTERY_VOLTAGE * Thrust0 * 0.85f;
         }
 
         // Motor Control

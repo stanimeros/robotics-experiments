@@ -78,6 +78,7 @@ void link_log(char level, const char* fmt, ...);
 // Flip a sign if the drone moves the wrong way on the first tethered test
 #define STICK_ROLL_SIGN  1.0f
 #define STICK_PITCH_SIGN -1.0f  // flipped 2026-12-14: forward stick flew it backwards
+#define STICK_YAW_SIGN   1.0f   // body z points down (sensor.cpp), so + yaw = nose right. Untested: flip if right turns left
 
 extern volatile float Stick[16];
 extern volatile float Stick_input[3];  // last pilot sticks from the app, each -1..1 (x, y, z)
