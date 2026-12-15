@@ -27,7 +27,7 @@
 #define HEAP_RESERVE   (80 * 1024)  // left for WiFi and BLE
 #define SECTOR         4096
 #define BB_MAGIC       0x42424653u  // "SFBB"
-#define BB_VERSION     1
+#define BB_VERSION     2  // 2: + below_cm, sr (34-byte samples)
 
 // Keep in sync with tools/pull_blackbox.py
 struct __attribute__((packed)) Sample {
@@ -41,8 +41,10 @@ struct __attribute__((packed)) Sample {
     uint8_t m_fr, m_fl, m_rr, m_rl; // motor duty * 255
     int8_t sx, sy, sz;              // pilot sticks * 100
     uint8_t front_cm;               // front ToF, capped at 255
+    uint8_t below_cm;               // bottom ToF raw (Clearance), capped at 255: alt_mm is room height
+    int8_t sr;                      // turn button * 100
 };
-static_assert(sizeof(Sample) == 32, "sample must stay 32 bytes");
+static_assert(sizeof(Sample) == 34, "sample must stay 34 bytes");
 
 struct __attribute__((packed)) Header {
     uint32_t magic;
@@ -102,6 +104,8 @@ void blackbox_sample(void) {
     s.sy      = stick8(Stick_input[1]);
     s.sz      = stick8(Stick_input[2]);
     s.front_cm = (uint8_t)constrain(Front_mm / 10, 0, 255);
+    s.below_cm = (uint8_t)constrain(Clearance * 100.0f, 0.0f, 255.0f);
+    s.sr       = stick8(Stick[RUDDER]);
     Head = Head + 1;
 }
 

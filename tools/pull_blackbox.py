@@ -22,27 +22,30 @@ import urllib.request
 
 OUT_DIR = pathlib.Path(__file__).resolve().parent.parent / "logs" / "blackbox"
 HEADER = struct.Struct("<IHHHHIIII16s20s")
-SAMPLE = struct.Struct("<IBBhhhhhhhhHBBBBbbbB")
+SAMPLE_V1 = struct.Struct("<IBBhhhhhhhhHBBBBbbbB")
+SAMPLE = struct.Struct("<IBBhhhhhhhhHBBBBbbbBBb")  # v2: + below_cm, stick_r
 MAGIC = 0x42424653
 MODES = {0: "INIT", 1: "CAL", 2: "FLY", 3: "PARK", 4: "LOG", 5: "LAND", 6: "FLIP"}
 COLUMNS = ["t", "mode", "link", "undervolt", "roll", "pitch", "yaw", "p", "q", "r", "alt", "alt_ref", "vbat",
-           "m_fr", "m_fl", "m_rr", "m_rl", "stick_x", "stick_y", "stick_z", "front_cm"]
+           "m_fr", "m_fl", "m_rr", "m_rl", "stick_x", "stick_y", "stick_z", "front_cm", "below_cm", "stick_r"]
 
 
 def decode(raw: bytes, stem: pathlib.Path) -> str:
     magic, version, sample_size, rate, flags, seq, n, ev_len, t0, fw, _ = HEADER.unpack_from(raw)
-    if magic != MAGIC or sample_size != SAMPLE.size:
+    fmt = {SAMPLE_V1.size: SAMPLE_V1, SAMPLE.size: SAMPLE}.get(sample_size)
+    if magic != MAGIC or fmt is None:
         raise ValueError(f"{stem}: not a black box record (version {version})")
     with stem.with_suffix(".csv").open("w", newline="") as f:
         w = csv.writer(f)
         w.writerow(COLUMNS)
         for i in range(n):
-            (t, mode, fl, roll, pitch, yaw, p, q, r, alt, ref, mv, fr, fl_, rr, rl, sx, sy, sz,
-             front) = SAMPLE.unpack_from(raw, HEADER.size + i * SAMPLE.size)
+            v = fmt.unpack_from(raw, HEADER.size + i * fmt.size)
+            (t, mode, fl, roll, pitch, yaw, p, q, r, alt, ref, mv, fr, fl_, rr, rl, sx, sy, sz, front) = v[:20]
+            below, sr = (v[20], v[21] / 100) if fmt is SAMPLE else ("", "")
             w.writerow([f"{(t - t0) / 1000:.2f}", MODES.get(mode, mode), fl & 1, (fl >> 1) & 1,
                         roll / 100, pitch / 100, yaw / 100, p / 10, q / 10, r / 10, alt / 1000, ref / 1000,
-                        mv / 1000, fr, fl_, rr, rl, sx / 100, sy / 100, sz / 100, front])
-    events = raw[HEADER.size + n * SAMPLE.size:][:ev_len].decode("utf-8", "replace")
+                        mv / 1000, fr, fl_, rr, rl, sx / 100, sy / 100, sz / 100, front, below, sr])
+    events = raw[HEADER.size + n * fmt.size:][:ev_len].decode("utf-8", "replace")
     # Event lines carry the drone's millis(); make them relative to the first sample like the CSV
     lines = []
     for line in events.splitlines():
