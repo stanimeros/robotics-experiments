@@ -106,7 +106,8 @@ const float Pitch_angle_eta = 0.125f;
 // Altitude control PID gain
 // alt_kp turns height error into a climb/sink speed: 0.6 = 18 cm low asks for 0.11 m/s back up.
 // Stock 0.38 asked for only 7 cm/s, so the drone sank and took 2 s to recover (black box 2026-12-14).
-const float alt_kp     = 0.6f;   // was 0.8: height bobbed +-20 cm every ~2.5 s (black box 2026-12-15)
+const float alt_kp     = 0.8f;   // 0.6 sagged 18 cm for ~5 s once z_dot_ti was softened (v3 flight 6); 0.8 bobbed
+                                 // before that, but with the stiff stock z_dot_ti
 const float alt_ti     = 10.0f;  // 200.0//soso 10.0
 const float alt_td     = 0.5f;   // 0.5//soso 0.5
 const float alt_eta    = 0.125f;
@@ -117,7 +118,10 @@ const float alt_period = 0.0333;
 #define YAW_HOLD_MAX_RATE (60.0f * PI / 180.0f)
 
 const float z_dot_kp  = 0.08f;  // stock; 0.12 bobbed. See voltage_scale()
-const float z_dot_ti  = 0.95f;  // 500.0//soso 0.95
+// z_dot_ti: the climb-speed loop's integral acts like a spring on the height. At 0.95 (stock) it swung with a
+// ~3.5 s period: the drone bobbed +-0.15 m every ~3.2 s with no input (black box v3 flight 5). Hover thrust is
+// set right now (HOVER_SCALE), so the integral has little to make up: 3.0 makes the spring ~3x softer.
+const float z_dot_ti  = 3.0f;   // stock 0.95
 const float z_dot_td  = 0.08f;  // 0.15//1.0//soso 0.08
 const float z_dot_eta = 0.125f;
 
