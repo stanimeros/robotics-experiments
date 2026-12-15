@@ -121,7 +121,11 @@ static void kill(const char *reason) {
     link_log('E', "KILL: %s", reason);
 }
 
+bool Land_routine = false;  // the pilot's land command, the hop timer or a touchdown: the network may land it itself
+
 static void land(const char *reason) {
+    Land_routine = strcmp(reason, "land command") == 0 || strcmp(reason, "hop complete") == 0 ||
+                   strcmp(reason, "touched down") == 0;
     Mode = AUTO_LANDING_MODE;
     link_log('W', "auto land: %s", reason);
 }

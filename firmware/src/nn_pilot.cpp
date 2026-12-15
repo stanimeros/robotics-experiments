@@ -17,14 +17,20 @@
 #define LIMIT_SINK  0.15f   // the floor rule's climb speed (LIMIT_SINK_MPS)
 #define BRAKE_LOOPS 400     // the PID's braking window after an up/down release, in loops
 
-// Real control (fw 0.7.1): once per flight, right after the PID's climb, the network takes over and flies the app's
-// sticks until landing; the PID chain keeps running underneath and takes back over on any check in supervise().
-#define NN_REAL_CONTROL 1  // 0 = shadow only. h4 rocked at ~5 Hz on the real drone (flights 8-9, fw 0.7.1): the sim
-                           // reacted faster to sharp commands than the drone; retrain before setting this to 1
-#define NN_TAKEOVER_ALT_ERR 0.10f  // m: the climb is done once this close to the height target (and >= 0.3 m up)
-#define NN_TILT_MAX    25.0f  // deg: more -> PID
-#define NN_ALT_ERR_MAX 0.30f  // m from the height target -> PID
-#define NN_SAT_MS      500    // an output pinned at its limit this long -> PID
+// End to end (fw 0.9.0): the network flies the whole flight -- take-off, the app's sticks, landing -- as trained in
+// nn/rl_pilot.py with PILOT_E2E=1. Take-off = up held until the take-off height, landing = down held at 0.3 m/s;
+// the firmware's auto_landing() still cuts the motors below 0.1 m. The PID is only the safety net: on trouble (tilt,
+// too high, height off target, stale height sensor, pinned output, a failsafe landing) it lands it (supervise()).
+#define NN_REAL_CONTROL 1  // 0 = shadow only
+#define LAND_STICK  (-0.75f)  // rl_pilot.LAND_STICK: 0.3 m/s down
+enum { PH_TAKEOFF, PH_FLYING, PH_LANDING };
+static uint8_t Phase = PH_TAKEOFF;
+static float Take_alt = 0.6f, Z_hold = 0.0f;
+static uint8_t Last_mode = 0;
+#define NN_TILT_MAX    25.0f  // deg: more -> the PID lands it
+#define NN_TOO_HIGH    1.5f   // m (CEILING_M): higher -> the PID lands it
+#define NN_ALT_ERR_MAX 0.30f  // m from its height target (not while taking off) -> the PID lands it
+#define NN_SAT_MS      500    // a roll/pitch/yaw output pinned at its limit this long -> the PID lands it
 #define LIM_T  0.15f          // output scaling, as trained (rl_pilot.LIM_*)
 #define LIM_RP 0.20f
 #define LIM_Y  0.15f
@@ -33,7 +39,7 @@ volatile float Nn_out[4] = {0, 0, 0, 0};
 volatile uint16_t Nn_us  = 0;
 volatile uint8_t Nn_ok   = 0;
 volatile uint8_t Nn_active = 0;
-static bool Nn_used = false;  // it gets one window per flight
+static bool Nn_used = false;  // it starts once per flight
 static uint32_t Active_since = 0, Sat_since = 0;
 
 #define HIST (NN_P_IN - 18) / 4  // past outputs the network sees (rl_pilot.HIST); [0] = the last one
@@ -75,50 +81,45 @@ void nn_pilot_init(void) {
 
 static float tilt_now_deg(void) { return fmaxf(fabsf(Roll_angle), fabsf(Pitch_angle)) * (float)RAD_TO_DEG; }
 
-// The PID only takes off and lands (the pilot's rule): on trouble the network does not hand over, the drone lands
-static void stop(char level, const char *why, bool land) {
+// On trouble the PID takes over to land (it never takes over to keep flying)
+static void stop(char level, const char *why) {
     Nn_active = 0;
-    link_log(level, "NN pilot stopped: %s (after %.1f s)%s", why, (millis() - Active_since) / 1000.0f,
-             land ? " -> landing" : "");
-    if (land) mission_request("land");
+    link_log(level, "NN pilot stopped: %s (after %.1f s) -> PID landing", why, (millis() - Active_since) / 1000.0f);
+    if (Mode == FLIGHT_MODE) mission_request("land");
 }
 
-// Every loop: take over when the climb is done, give back on the first sign of trouble
+// Every loop: start at take-off, stop on the first sign of trouble
 static void supervise(void) {
     const uint32_t now = millis();
-    const float tilt   = tilt_now_deg();
-    const float aerr   = fabsf(Alt_ref - Altitude2);
     if (Nn_active) {
         bool pinned = false;
-        for (int k = 0; k < 4; k++) pinned |= fabsf(Nn_out[k]) >= 0.99f;
+        for (int k = 1; k < 4; k++) pinned |= fabsf(Nn_out[k]) >= 0.99f;  // thrust may sit at +1 while taking off
         Sat_since = pinned ? (Sat_since ? Sat_since : now) : 0;
-        if (Mode != FLIGHT_MODE)
-            stop('I', "landing", false);
-        else if (tilt > NN_TILT_MAX)
-            stop('W', "tilt over 25 deg", true);
-        else if (aerr > NN_ALT_ERR_MAX)
-            stop('W', "height 0.3 m off target", true);
+        if (Mode == AUTO_LANDING_MODE && !Land_routine)
+            stop('W', "a failsafe landing");
+        else if (tilt_now_deg() > NN_TILT_MAX)
+            stop('W', "tilt over 25 deg");
+        else if (Altitude2 > NN_TOO_HIGH)
+            stop('W', "too high (over 1.5 m)");
+        else if (Phase == PH_FLYING && fabsf(Z_hold - Altitude2) > NN_ALT_ERR_MAX)
+            stop('W', "height 0.3 m off target");
         else if (!tof_fresh(300))
-            stop('W', "height sensor silent", true);
+            stop('W', "height sensor silent");
         else if (Sat_since && now - Sat_since > NN_SAT_MS)
-            stop('W', "an output pinned at its limit", true);
+            stop('W', "an output pinned at its limit");
         return;
     }
-    // Right after the PID's climb, whatever the sticks do (the pilot keeps flying from the app)
-    const bool climbed = NN_REAL_CONTROL && Nn_ok && !Nn_used && Mode == FLIGHT_MODE && Clearance >= 0.3f && aerr < NN_TAKEOVER_ALT_ERR &&
-                         tilt < 10.0f && tof_fresh(300) &&
-                         fabsf(Nn_out[0]) < 0.5f;  // not while it wants full thrust: flights 8-9 took over at +1.0
-                                                   // (the PID climbs slower than it would) and shot up 0.4 m
-    if (climbed) {
+    if (NN_REAL_CONTROL && Nn_ok && !Nn_used && Mode == FLIGHT_MODE && tof_fresh(300)) {
         Nn_active = 1;
         Nn_used   = true;
-        // Start like every training episode: integrals at zero, heading held from here. Standing by during the PID's
-        // slow climb wound the height integral up (flights 10-11) and it took over asking for full thrust.
+        Phase     = PH_TAKEOFF;
+        Take_alt  = Alt_ref;  // mission.cpp's take-off height
+        Z_hold    = Altitude2;
         Integ = Ir = Ip = Iy = 0;
-        Yaw_hold = Yaw_angle;
+        Yaw_hold     = Yaw_angle;
         Active_since = now;
         Sat_since    = 0;
-        link_log('I', "NN pilot in control (%s), until landing", NN_P_NAME);
+        link_log('I', "NN pilot flying (%s): take-off to %.2f m", NN_P_NAME, Take_alt);
     }
 }
 
@@ -155,28 +156,34 @@ void nn_pilot_update(void) {
 
     const uint32_t t0 = micros();
     const float dt    = last_us ? fminf((t0 - last_us) * 1e-6f, DT_MAX) : NN_PERIOD / 400.0f;
-    // First step in the air: take the heading now. start_flight() resets the AHRS, which jumps the yaw to -180 deg;
-    // a hold taken while parked made the network see up to 52 deg of error all flight (fw <= 0.6.3, yaw pinned 0.85).
-    if (!last_us) Yaw_hold = Yaw_angle;
+    // Take the heading again whenever the mode changes: start_flight() and the switch to landing reset the AHRS, which
+    // jumps the yaw (to -180 deg); a hold from before made the network see up to 52 deg of error (fw <= 0.6.3)
+    if (!last_us || Mode != Last_mode) Yaw_hold = Yaw_angle;
+    Last_mode = Mode;
     last_us           = t0;
+    // phases, as rl_pilot.e2e_sticks
+    if (Phase == PH_TAKEOFF && Altitude2 >= Take_alt) Phase = PH_FLYING;
+    if (Mode == AUTO_LANDING_MODE) Phase = PH_LANDING;
 
     // tilt: the PID chain's own targets (sticks, expo, obstacle guard), errors as in angle_control()
-    const float roll_ref = Roll_angle_reference, pitch_ref = Pitch_angle_reference;
+    const bool taking_off = Phase == PH_TAKEOFF;
+    const float roll_ref = taking_off ? 0.0f : Roll_angle_reference, pitch_ref = taking_off ? 0.0f : Pitch_angle_reference;
     const float er = roll_ref - (Roll_angle - Roll_angle_offset);
     const float ep = pitch_ref - (Pitch_angle - Pitch_angle_offset);
     Ir += (clampf(er, -0.2f, 0.2f) - Ir) * dt / TILT_I_TAU;
     Ip += (clampf(ep, -0.2f, 0.2f) - Ip) * dt / TILT_I_TAU;
 
     // heading: hold where it points when the turn button is released
-    const float turn = Stick[RUDDER];
+    const float turn = Phase == PH_FLYING ? Stick[RUDDER] : 0.0f;
     if (turn != 0.0f) Yaw_hold = Yaw_angle;
     float eh = Yaw_hold - Yaw_angle;
     while (eh > PI) eh -= 2 * PI;
     while (eh < -PI) eh += 2 * PI;
     Iy = turn != 0.0f ? 0.0f : Iy + (clampf(eh, -0.2f, 0.2f) - Iy) * dt / YAW_I_TAU;
 
-    // height: same target as the PID (Alt_ref follows while the button is held and while braking after it)
-    const float z       = Mode == FLIGHT_MODE ? Stick_input[2] : 0.0f;
+    // height: its own target, as Pilot.obs (follows while up/down is held and while braking after it).
+    // Take-off = up held, landing = down held at 0.3 m/s.
+    const float z = Phase == PH_TAKEOFF ? 1.0f : Phase == PH_LANDING ? LAND_STICK : Stick_input[2];
     const bool pressing = fabsf(z) >= 0.2f;
     if (Was_press && !pressing) {
         Braking     = true;
@@ -189,7 +196,8 @@ void nn_pilot_update(void) {
     float vz_cmd         = pressing ? PILOT_VZ * z : 0.0f;
     if (vz_cmd > 0 && Altitude2 >= ALT_REF_CAP) vz_cmd = 0.0f;
     if (low && vz_cmd < LIMIT_SINK) vz_cmd = LIMIT_SINK;
-    const float e   = Alt_ref - Altitude2;
+    if (following) Z_hold = Altitude2;
+    const float e   = Z_hold - Altitude2;
     const float err = clampf(e, -0.3f, 0.3f) + (following ? 0.5f * clampf(vz_cmd - Alt_velocity, -0.5f, 0.5f) : 0.0f);
     Integ += (err - Integ) * dt / I_TAU;
 

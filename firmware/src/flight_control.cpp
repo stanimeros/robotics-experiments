@@ -915,8 +915,9 @@ void rate_control(void) {
     float p_ref, q_ref, r_ref;
     float p_err, q_err, r_err, z_dot_err;
 
-    // Rate Control
-    if ((Thrust_command / BATTERY_VOLTAGE < Motor_on_duty_threshold) && (Flip_flag == 0)) {
+    // Rate Control. The pilot network drives the motors from the first loop of the take-off to the motor cut.
+    const bool nn_drive = Nn_active && (Mode == FLIGHT_MODE || Mode == AUTO_LANDING_MODE);
+    if (!nn_drive && (Thrust_command / BATTERY_VOLTAGE < Motor_on_duty_threshold) && (Flip_flag == 0)) {
         reset_rate_control();
     } else {
         // Control angle velocity
@@ -963,7 +964,7 @@ void rate_control(void) {
         // 正規化Duty. The PID chain above always runs; while the pilot network is in control (nn_pilot.cpp) its
         // duties go to the motors instead, through the same filter and limits.
         float d[4];
-        if (Nn_active && Mode == FLIGHT_MODE) {
+        if (nn_drive) {
             nn_pilot_duty(d);
         } else {
             d[0] = (Thrust_command + vk * (-Roll_rate_command + Pitch_rate_command + Yaw_rate_command) * 0.25f) / BATTERY_VOLTAGE;

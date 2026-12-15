@@ -151,14 +151,18 @@ class Sim3D(sim.Sim):
             scale = d / self.ex
             self.rot_noise += (self.rng.normal(0, 1, (self.n, 3)) * ROT_NOISE * getattr(self, 'rot_noise_scale', 1.0)
                                - self.rot_noise) * h / 0.05
-            pd = self.A_r * scale * (fl + rl - fr - rr) * 4 - self.D_rp * self.p + self.bias_p + self.rot_noise[:, 0]
-            qd = self.A_p * scale * (fr + fl - rr - rl) * 4 - self.D_rp * self.q + self.bias_q + self.rot_noise[:, 1]
-            rd = self.A_y * scale * (fr + rl - fl - rr) * 4 - self.D_y * self.r + self.bias_r + self.rot_noise[:, 2]
+            # turbulence and the off-centre push come from the props' airflow: gone with the motors off (landing cut)
+            flow = np.clip(f.sum(1), 0, 1.5) if getattr(self, "floor", False) else np.ones(self.n)
+            rn = self.rot_noise * flow[:, None]
+            bp, bq, br = self.bias_p * flow, self.bias_q * flow, self.bias_r * flow
+            pd = self.A_r * scale * (fl + rl - fr - rr) * 4 - self.D_rp * self.p + bp + rn[:, 0]
+            qd = self.A_p * scale * (fr + fl - rr - rl) * 4 - self.D_rp * self.q + bq + rn[:, 1]
+            rd = self.A_y * scale * (fr + rl - fl - rr) * 4 - self.D_y * self.r + br + rn[:, 2]
             # moving sideways: the props' airflow pushes the drone back toward level (rotor drag / blade flapping)
             self.u += (-G * np.sin(self.pitch) - H_DRAG * self.u) * h   # forward speed (nose down = forward)
             self.v += (G * np.sin(self.roll) - H_DRAG * self.v) * h     # rightward speed (right side down = right)
-            pd = pd - self.k_flap * self.v
-            qd = qd + self.k_flap * self.u
+            pd = pd - self.k_flap * flow * self.v
+            qd = qd + self.k_flap * flow * self.u
             if self.hits:
                 kick = (self.hit_left > 0)[:, None] * self.hit_acc[:, None] * np.array([6.0, 6.0, 1.0])
                 pd, qd, rd = pd + kick[:, 0], qd + kick[:, 1], rd + kick[:, 2]

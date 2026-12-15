@@ -479,6 +479,8 @@ def run(ctl, n=128, seed=7, randomize=True, d=0.0, hits=False, seconds=None, w=N
     target = None
     for k in range(int(seconds * S.LOOP_HZ)):
         s.pilot()
+        if e2e:
+            e2e_sticks(s)  # before anything reads the sticks (the pilot model holds below Z_MIN)
         if ctl == "pid":
             duty = pid(s)
             if k % PERIOD == 0:
@@ -490,7 +492,6 @@ def run(ctl, n=128, seed=7, randomize=True, d=0.0, hits=False, seconds=None, w=N
                 c.a_prev = a
             duty = c.filt(target, 1 / S.LOOP_HZ)
         if e2e:
-            e2e_sticks(s)
             duty = np.where((s.phase == LANDED)[:, None], 0.0, duty)
             if k == 0:
                 touch = np.full(n, np.nan)

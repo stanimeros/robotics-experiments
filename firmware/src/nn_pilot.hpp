@@ -1,8 +1,7 @@
-// The pilot network. It runs next to the PID chain every 2nd loop while flying or landing (shadow), and once per
-// flight it flies for real: right after the PID's climb (>= 0.3 m, within 0.1 m of the
-// height target) it drives the motors, following the app's
-// sticks, until landing. The PID only takes off and lands: on tilt > 25 deg, height 0.3 m off, a stale height
-// sensor or an output pinned at its limit the drone lands (nn_pilot.cpp, supervise()). NN_REAL_CONTROL 0 = shadow. Outputs: thrust, roll, pitch, yaw push, each -1..1.
+// The pilot network flies the whole flight (fw 0.9.0, end to end): from the take-off command it drives the motors --
+// take-off (up held to the take-off height), the app's sticks, landing (down held at 0.3 m/s) -- and the firmware's
+// auto_landing() cuts the motors below 0.1 m. On tilt > 25 deg, over 1.5 m, height 0.3 m off, a stale height sensor or a
+// roll/pitch/yaw output pinned at its limit, or a failsafe landing (link, battery, barometer) the PID lands it (nn_pilot.cpp, supervise()). NN_REAL_CONTROL 0 = shadow.
 // Inputs are built exactly like Pilot.obs() in nn/rl_pilot.py; weights in nn_pilot_weights.h (rl_pilot.py export).
 #pragma once
 #include <stdint.h>
