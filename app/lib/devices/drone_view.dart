@@ -43,14 +43,35 @@ class _DroneViewState extends State<DroneView> {
     final (status, color) = takingOff ? ('TAKING OFF', Hud.cyan) : _status(mode, killed, connected);
     final flying = connected && mode == 'FLY';
 
-    // Top bar, full width: status, then the numbers
+    // Top bar, full width: back to the device list, status, then the numbers
     final topBar = HudPanel(
       accent: color,
-      padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 18),
+      padding: const EdgeInsets.fromLTRB(4, 6, 18, 6),
       child: Row(
         children: [
+          // Back to the device list: a framed HUD button like the others, so it reads as a button
+          Padding(
+            padding: const EdgeInsets.only(left: 8, right: 12),
+            child: Material(
+              color: Colors.transparent,
+              child: InkWell(
+                onTap: () => Navigator.of(context).pop(),
+                borderRadius: BorderRadius.circular(10),
+                child: Container(
+                  width: 44,
+                  height: 44,
+                  decoration: BoxDecoration(
+                    color: Hud.cyan.withValues(alpha: 0.08),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: Hud.cyan.withValues(alpha: 0.7), width: 1.4),
+                  ),
+                  child: const Icon(Icons.arrow_back, color: Hud.cyan, size: 22),
+                ),
+              ),
+            ),
+          ),
           SizedBox(
-            width: 190,
+            width: 170,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -125,7 +146,10 @@ class _DroneViewState extends State<DroneView> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 topBar,
-                const SizedBox(height: 8),
+                const SizedBox(height: 6),
+                // Latest message, full width so it is not cut off
+                EventTicker(device: d),
+                const SizedBox(height: 6),
                 Expanded(
                   child: Row(
                     children: [
@@ -142,11 +166,7 @@ class _DroneViewState extends State<DroneView> {
                       Expanded(
                         child: Column(
                           mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            EventTicker(device: d),
-                            const SizedBox(height: 8),
-                            buttons,
-                          ],
+                          children: [buttons],
                         ),
                       ),
                       const SizedBox(width: 24),

@@ -191,7 +191,7 @@ void mission_update(void) {
     if (Takeoff_pending && (req == REQ_LAND || req == REQ_KILL)) {
         Takeoff_pending = false;
         req             = REQ_NONE;
-        link_log('W', "takeoff cancelled");
+        link_log('W', "takeoff cancelled: Land or Kill pressed while preparing");
     }
 
     if (req == REQ_KILL) {
@@ -215,7 +215,7 @@ void mission_update(void) {
             land("battery low");
     } else if (req == REQ_TAKEOFF) {
         if (Mode != PARKING_MODE)
-            link_log('W', "takeoff refused: mode %s", mode_name(Mode));
+            link_log('W', "takeoff refused: not parked (%s)", mode_name(Mode));
         else if (!rc_isconnected())
             link_log('W', "takeoff refused: no heartbeat");
         else if (Voltage < MIN_TAKEOFF_VOLT)
@@ -231,7 +231,7 @@ void mission_update(void) {
             start_calibration();
         }
     } else if (req == REQ_LAND) {
-        link_log('I', "land ignored: mode %s", mode_name(Mode));
+        link_log('I', "land ignored: not flying (%s)", mode_name(Mode));
     }
     calibration_update();
 

@@ -126,7 +126,12 @@ class BleRoboLinkDevice extends RoboLinkDevice {
       setState(manifest == null ? LinkState.connecting : LinkState.reconnecting);
       await UniversalBle.connect(id, timeout: const Duration(seconds: 10));
       await UniversalBle.discoverServices(id);
-      manifest = Manifest.parse(await UniversalBle.read(id, RoboLinkUuids.service, RoboLinkUuids.info));
+      // Android starts at 20-byte packets: messages arrived cut ("mode PARK -> INIT (") and the 22-byte stick
+      // command did not fit. iOS negotiates a big size by itself. 247 is the most the ESP32 (NimBLE) accepts.
+      try {
+        await UniversalBle.requestMtu(id, 247);
+      } catch (_) {}
+      manifest =Manifest.parse(await UniversalBle.read(id, RoboLinkUuids.service, RoboLinkUuids.info));
 
       _valueSubs.add(UniversalBle.characteristicValueStream(id, RoboLinkUuids.telem)
           .listen((b) => receiveTelemetry(parseTelemetry(b))));

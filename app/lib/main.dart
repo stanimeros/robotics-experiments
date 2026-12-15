@@ -82,7 +82,12 @@ class _ScanScreenState extends State<ScanScreen> {
       if (mounted) setState(() => _found[d.deviceId] = d);
     });
     try {
-      await UniversalBle.startScan(scanFilter: ScanFilter(withServices: [RoboLinkUuids.service]));
+      await UniversalBle.requestPermissions(); // Android asks for Bluetooth here; iOS already asked
+      await UniversalBle.startScan(
+        scanFilter: ScanFilter(withServices: [RoboLinkUuids.service]),
+        // The ESP32 boards advertise legacy BLE 4; Android scans BLE 5 extended by default
+        platformConfig: PlatformConfig(android: AndroidOptions(legacy: true, scanMode: AndroidScanMode.lowLatency)),
+      );
     } catch (e) {
       debugPrint('scan failed: $e');
     }
@@ -220,8 +225,11 @@ class _DeviceScreenState extends State<DeviceScreen> {
               builder: (context, _) => Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  _TopBar(title: _device.name.toUpperCase(), onBack: () => Navigator.of(context).pop()),
-                  const SizedBox(height: 16),
+                  // Landscape (the drone screen) has its own back button in its status bar: no room for this one
+                  if (MediaQuery.sizeOf(context).width < MediaQuery.sizeOf(context).height) ...[
+                    _TopBar(title: _device.name.toUpperCase(), onBack: () => Navigator.of(context).pop()),
+                    const SizedBox(height: 16),
+                  ],
                   Expanded(
                     child: AnimatedSwitcher(
                       duration: const Duration(milliseconds: 400),
