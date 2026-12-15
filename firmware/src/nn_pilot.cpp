@@ -21,7 +21,8 @@ volatile float Nn_out[4] = {0, 0, 0, 0};
 volatile uint16_t Nn_us  = 0;
 volatile uint8_t Nn_ok   = 0;
 
-static float A_prev[4] = {0, 0, 0, 0};
+#define HIST (NN_P_IN - 18) / 4  // past outputs the network sees (rl_pilot.HIST); [0] = the last one
+static float A_hist[4][4] = {};
 static float Integ = 0, Ir = 0, Ip = 0, Iy = 0, Yaw_hold = 0;
 static bool Was_press = false, Braking = false;
 static uint16_t Brake_loops = 0;
@@ -62,7 +63,9 @@ void nn_pilot_update(void) {
     static uint32_t last_us = 0;
     const bool airborne     = Mode == FLIGHT_MODE || Mode == AUTO_LANDING_MODE;
     if (!airborne) {
-        for (int k = 0; k < 4; k++) A_prev[k] = Nn_out[k] = 0;
+        for (int h = 0; h < 4; h++)
+            for (int k = 0; k < 4; k++) A_hist[h][k] = 0;
+        for (int k = 0; k < 4; k++) Nn_out[k] = 0;
         Integ = Ir = Ip = Iy = 0;
         Yaw_hold  = Yaw_angle;
         Was_press = Braking = false;
@@ -112,7 +115,7 @@ void nn_pilot_update(void) {
     const float err = clampf(e, -0.3f, 0.3f) + (following ? 0.5f * clampf(vz_cmd - Alt_velocity, -0.5f, 0.5f) : 0.0f);
     Integ += (err - Integ) * dt / I_TAU;
 
-    const float x[NN_P_IN] = {
+    float x[NN_P_IN] = {
         roll_ref / 0.2f,
         pitch_ref / 0.2f,
         clampf(er / 0.2f, -3, 3),
@@ -131,13 +134,14 @@ void nn_pilot_update(void) {
         Ir / 0.05f,
         Ip / 0.05f,
         Iy / 0.05f,
-        A_prev[0],
-        A_prev[1],
-        A_prev[2],
-        A_prev[3],
     };
+    static_assert(NN_P_IN >= 18 && (NN_P_IN - 18) % 4 == 0 && (NN_P_IN - 18) / 4 <= 4, "18 inputs + up to 4 past outputs");
+    for (int h = 0; h < HIST; h++)
+        for (int k = 0; k < 4; k++) x[18 + 4 * h + k] = A_hist[h][k];
     float y[NN_P_OUT];
     forward(x, y);
-    for (int k = 0; k < 4; k++) A_prev[k] = Nn_out[k] = clampf(y[k], -1, 1);
+    for (int h = 3; h > 0; h--)
+        for (int k = 0; k < 4; k++) A_hist[h][k] = A_hist[h - 1][k];
+    for (int k = 0; k < 4; k++) A_hist[0][k] = Nn_out[k] = clampf(y[k], -1, 1);
     Nn_us = (uint16_t)min<uint32_t>(micros() - t0, 65535);
 }

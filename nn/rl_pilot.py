@@ -27,16 +27,17 @@ import sim
 import sim3d as S
 
 OUT = pathlib.Path(__file__).resolve().parent / "out"
-POLICY = OUT / "pilot_policy.zip"
+POLICY = OUT / __import__("os").environ.get("PILOT_POLICY", "pilot_policy.zip")
 BC_POLICY = OUT / "pilot_bc.zip"
-PERIOD = 2             # network runs every 2nd loop (~165 Hz at 330 Hz)
+PERIOD = int(__import__("os").environ.get("PILOT_PERIOD", 2))  # network runs every PERIOD-th loop (2: ~165 Hz at 330 Hz)
 EPISODE_S = 10.0
 LIM_T = 0.15           # thrust: +-15% of hover duty (the firmware's height clamp)
 LIM_RP = 0.20          # roll / pitch push: duty difference per motor
 LIM_Y = 0.15           # yaw push
 I_TAU = 2.0            # s, height integral
 TILT_I_TAU = 1.0       # s, tilt error integrals (off-centre weight, calibration error)
-N_OBS, N_ACT = 22, 4
+HIST = int(__import__("os").environ.get("PILOT_HIST", 1))  # how many of its own past outputs the network sees
+N_OBS, N_ACT = 18 + 4 * HIST, 4
 YAW_I_TAU = 1.0        # s, heading error integral
 
 
@@ -63,7 +64,7 @@ class Pilot:
         self.was_press = np.zeros(n, bool)
         self.braking = np.zeros(n, bool)
         self.brake_t = np.zeros(n)
-        self.a_prev = np.zeros((n, N_ACT))
+        self.a_hist = np.zeros((n, HIST, N_ACT))  # [:, 0] = last output
         self.duty = np.zeros((n, 4))
 
     def reset(self, m, s):
@@ -72,7 +73,7 @@ class Pilot:
         for a in (self.integ, self.ir, self.ip, self.iy, self.brake_t):
             a[m] = 0
         self.was_press[m] = self.braking[m] = False
-        self.a_prev[m] = 0
+        self.a_hist[m] = 0
         self.duty[m] = sim.hover_duty(s.v_oc[m])[:, None]
 
     def targets(self, s):
@@ -110,7 +111,16 @@ class Pilot:
             s.stick_r, np.clip(eh / 0.5, -3, 3),
             np.clip(e / 0.3, -3, 3), np.clip(s.vz_est_n / 0.5, -3, 3), vz_cmd / sim.PILOT_VZ,
             following.astype(float), self.integ / 0.1, (s.vmeas - 3.8) / 0.3,
-            self.ir / 0.05, self.ip / 0.05, self.iy / 0.05], 1), self.a_prev], 1).astype(np.float32)
+            self.ir / 0.05, self.ip / 0.05, self.iy / 0.05], 1), self.a_hist.reshape(self.n, -1)], 1).astype(np.float32)
+
+    @property
+    def a_prev(self):
+        return self.a_hist[:, 0]
+
+    @a_prev.setter
+    def a_prev(self, a):
+        """Record a new output: the history shifts by one (the motors still carry the last few, ~30 ms of lag)."""
+        self.a_hist = np.concatenate([np.asarray(a, dtype=float)[:, None], self.a_hist[:, :-1]], 1)
 
     def to_duty(self, a, s):
         a = np.clip(a, -1, 1)
@@ -183,6 +193,8 @@ class PilotEnv(VecEnv):
         for _ in range(PERIOD):
             s.pilot()
             crashed |= s.step4(c.filt(target, 1 / S.LOOP_HZ))
+        da = np.abs(a - c.a_prev).sum(1)
+        c.a_prev = a  # before the observation: like on the drone, it sees the output it just sent
         obs = c.obs(s)
         er, ep, eh, e, vz_cmd = c._e
         turning = s.stick_r != 0
@@ -192,11 +204,10 @@ class PilotEnv(VecEnv):
         cost = ((np.abs(er) + np.abs(ep)) / 0.1                  # tilt follows the stick (6 deg total ~ 1)
                 + np.minimum(yaw_err, 3)                         # turn rate / heading hold
                 + 1.5 * (np.abs(e) / 0.15 + np.abs(s.vz - vz_cmd) / 0.3)  # height
-                + 0.01 * (np.abs(s.p) + np.abs(s.q))             # no wobble
-                + 0.5 * np.abs(a - c.a_prev).sum(1)              # smooth motors
+                + (np.abs(s.p) + np.abs(s.q)) / 1.75             # no wobble: 100 deg/s ~ 1 (round 2 rocked at 40-60 deg/s)
+                + 1.0 * da                                       # smooth motors
                 + 0.05 * (a ** 2).sum(1))
         rew = np.exp(-0.5 * cost) - 50 * crashed
-        c.a_prev = a
         self.ep_ret += rew
         self.ep_len += 1
         done = crashed | (s.t >= EPISODE_S)
@@ -286,7 +297,8 @@ def new_model(env):
 
     return PPO("MlpPolicy", env, n_steps=256, batch_size=8192, n_epochs=5, learning_rate=2e-4, gamma=0.99,
                 gae_lambda=0.95, clip_range=0.2, verbose=1,
-                policy_kwargs=dict(net_arch=dict(pi=[64, 64], vf=[128, 128]), log_std_init=-1.5))
+                policy_kwargs=dict(net_arch=dict(pi=[64, 64], vf=[128, 128]),
+                                   log_std_init=float(__import__("os").environ.get("PILOT_LOGSTD", -1.5))))
 
 
 def bc():
@@ -343,7 +355,7 @@ def run(ctl, n=128, seed=7, randomize=True, d=0.0, hits=False, seconds=EPISODE_S
     c.reset(m, s)
     w = mlp_weights() if ctl == "nn" else None
     crashed = np.zeros(n, bool)
-    tilt, head, hgt, refs, angs = [], [], [], [], []
+    tilt, head, hgt, refs, angs, wob = [], [], [], [], [], []
     target = None
     for k in range(int(seconds * S.LOOP_HZ)):
         s.pilot()
@@ -365,20 +377,23 @@ def run(ctl, n=128, seed=7, randomize=True, d=0.0, hits=False, seconds=EPISODE_S
             angs.append(np.where(np.r_[crashed, crashed], np.nan, np.r_[s.roll, s.pitch]))
             head.append(np.where(crashed | (s.stick_r != 0), np.nan, np.degrees(np.abs(c._e[2]))))
             hgt.append(np.where(crashed, np.nan, 100 * np.abs(c._e[3])))
+            wob.append(np.where(crashed, np.nan, np.degrees(np.hypot(s.p, s.q))))
     rms = lambda x: np.sqrt(np.nanmean(np.square(np.array(x))))
     rf, an = np.array(refs).ravel(), np.array(angs).ravel()
     ok = np.isfinite(rf) & np.isfinite(an) & (np.abs(rf) > np.radians(2))  # while the stick asks for some tilt
     follow = np.sum(rf[ok] * an[ok]) / np.sum(rf[ok] ** 2)  # how much of the asked tilt it reaches
-    return dict(tilt=rms(tilt), heading=rms(head), height=rms(hgt), follow=follow, crashes=int(crashed.sum()))
+    wobble = np.nanmedian(np.sqrt(np.nanmean(np.square(np.array(wob)), axis=0)))  # typical drone's roll/pitch rate rms
+    return dict(tilt=rms(tilt), heading=rms(head), height=rms(hgt), follow=follow, wobble=wobble,
+                crashes=int(crashed.sum()))
 
 
 def compare():
-    print(f"{'':42s} {'tilt err':>9s} {'heading':>8s} {'height':>8s} {'follow':>7s} {'crashes':>8s}   (128 drones x 10 s each)")
+    print(f"{'':42s} {'tilt err':>9s} {'heading':>8s} {'height':>8s} {'follow':>7s} {'wobble':>9s} {'crashes':>8s}   (128 drones x 10 s)")
     for name, kw in SCENARIOS.items():
         for ctl in ("pid", "nn"):
             r = run(ctl, **kw)
             print(f"{name if ctl == 'pid' else '':38s} {ctl:4s} {r['tilt']:7.2f}deg {r['heading']:6.1f}deg "
-                  f"{r['height']:6.1f}cm {100 * r['follow']:5.0f}% {r['crashes']:8d}")
+                  f"{r['height']:6.1f}cm {100 * r['follow']:5.0f}% {r['wobble']:5.0f}deg/s {r['crashes']:8d}")
 
 
 def export(path):
