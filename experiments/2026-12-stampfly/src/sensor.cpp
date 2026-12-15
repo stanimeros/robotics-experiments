@@ -66,13 +66,23 @@ volatile float Altitude        = 0.0f;
 volatile float Altitude2       = 0.0f;
 volatile float Clearance       = 0.0f;  // real distance to whatever is below (m), furniture included
 
-// Height comes from the barometer: height above the takeoff floor, whatever is below (bed, table).
-// The bottom ToF only gives Clearance, the space under the drone (touchdown, landing, takeoff).
-// Pressure to height: 1 Pa = 0.085 m near sea level. The ground pressure follows the reading while
-// not flying, so each takeoff starts at 0. Without a barometer it falls back to the ToF.
-#define BARO_M_PER_PA 0.085f
-#define BARO_R        (0.05f * 0.05f)  // barometer noise ~5 cm, for the height Kalman filter
-static float Baro_ground_pa = 0.0f;
+// Height comes from the bottom ToF; the barometer confirms falls. The ToF measures the distance to
+// whatever is below, so flying onto a bed it reads 0.6 m "lower" and the drone climbed to make up for it.
+// The barometer cannot be the height itself (it sits in the prop wash: 0.2-0.9 m off, changing with
+// thrust, v3 flight 3), but over half a second while flying its changes are good (v3 flight 2: flat
+// while the ToF dropped 0.6 m onto the bed). So: if the ToF moved a lot in CHECK_WINDOW and the barometer
+// did not confirm it, the surface changed, not the drone: that part goes into Surface_offset_mm and the
+// height stays continuous (height above the takeoff floor). Clearance stays the raw ToF.
+#define BARO_M_PER_PA    0.085f  // 1 Pa = 8.5 cm near sea level
+#define CHECK_WINDOW     15      // ToF samples, ~0.5 s at 30 Hz
+#define CHECK_MIN_MM     350     // ToF must move at least this much in the window
+#define CHECK_UNCONF_MM  300     // and the barometer must disagree by this much
+                                // (350/300: replaying v3 flights 1-3 caught the 3 bed crossings and nothing else;
+                                // 200/150 fired 21 times on real moves, the barometer lags short ones)
+#define CHECK_SETTLE     105     // samples (~3.5 s) after the motors start: takeoff prop wash settled
+#define CHECK_MIN_RANGE  150     // below this: ground effect, landing, touchdown
+static int16_t Surface_offset_mm = 0;
+static float Baro_smooth_mm      = 0.0f;  // barometer height, smoothed (only changes are used)
 volatile float Alt_velocity    = 0.0f;
 volatile float Az              = 0.0;
 volatile float Az_bias         = 0.0;
@@ -158,7 +168,7 @@ void sensor_init() {
     Drone_ahrs.begin(400.0);
     ina3221.begin(&Wire1);
     ina3221.reset();
-    if (baro_init()) EstimatedAltitude.R = BARO_R;
+    baro_init();
     voltage_filter.set_parameter(0.005, 0.0025);
 
     uint16_t cnt = 0;
@@ -334,6 +344,42 @@ float sensor_read(void) {
                     old_range[1]    = Range;
                 }
 
+                // Falls confirmed by the barometer (see CHECK_WINDOW)
+                {
+                    static int16_t tof[CHECK_WINDOW + 1];  // [0] newest
+                    static float baro[CHECK_WINDOW + 1];
+                    static uint8_t n         = 0;
+                    static uint16_t airborne_n = 0;
+                    const bool airborne = Mode == FLIGHT_MODE && baro_ok();  // not landing: that descent is real
+                    if (!airborne) {
+                        Surface_offset_mm = 0;
+                        n                 = 0;
+                        airborne_n        = 0;
+                    } else {
+                        if (airborne_n < 0xFFFF) airborne_n++;
+                        for (int i = CHECK_WINDOW; i > 0; i--) {
+                            tof[i]  = tof[i - 1];
+                            baro[i] = baro[i - 1];
+                        }
+                        tof[0]  = Range;
+                        baro[0] = Baro_smooth_mm;
+                        if (Range < CHECK_MIN_RANGE) n = 0;  // near the ground: start over
+                        if (n < CHECK_WINDOW + 1) n++;
+                        if (airborne_n > CHECK_SETTLE && n > CHECK_WINDOW) {
+                            const float d_tof  = (float)(tof[0] - tof[CHECK_WINDOW]);
+                            const float d_baro = baro[0] - baro[CHECK_WINDOW];
+                            const float unconf = d_tof - d_baro;
+                            if (fabsf(d_tof) > CHECK_MIN_MM && fabsf(unconf) > CHECK_UNCONF_MM &&
+                                fabsf(d_baro) < 0.5f * fabsf(d_tof)) {
+                                Surface_offset_mm = constrain(Surface_offset_mm - (int)unconf, -1000, 1000);
+                                n                 = 1;  // measure the rest from here
+                                link_log('I', "surface below changed: %+.2f m (barometer %+.2f m), height kept",
+                                         -d_tof / 1000.0f, d_baro / 1000.0f);
+                            }
+                        }
+                    }
+                }
+
                 // USBSerial.printf("%9.6f, %9.6f, %9.6f, %9.6f, %9.6f\r\n",Elapsed_time,Altitude/1000.0,  Altitude2,
                 // Alt_velocity,-(Accel_z_raw - Accel_z_offset)*9.81/(-Accel_z_offset));
             }
@@ -341,16 +387,11 @@ float sensor_read(void) {
             dcnt++;
 
         Clearance = (float)Range / 1000.0f;
-        float height = (float)Range / 1000.0f;
-        if (baro_ok() && Baro_pa > 0.0f) {
-            const bool airborne = Mode == FLIGHT_MODE || Mode == AUTO_LANDING_MODE || Mode == FLIP_MODE;
-            if (Baro_ground_pa == 0.0f)
-                Baro_ground_pa = Baro_pa;
-            else if (!airborne)
-                Baro_ground_pa += (Baro_pa - Baro_ground_pa) * 0.01f;
-            height = (Baro_ground_pa - Baro_pa) * BARO_M_PER_PA;
+        if (Baro_pa > 0.0f) {
+            const float mm = -Baro_pa * BARO_M_PER_PA * 1000.0f;  // absolute, only differences matter
+            Baro_smooth_mm = Baro_smooth_mm == 0.0f ? mm : Baro_smooth_mm + (mm - Baro_smooth_mm) * 0.02f;  // ~0.12 s
         }
-        Altitude  = alt_filter.update(height, Interval_time);
+        Altitude  = alt_filter.update((float)(Range + Surface_offset_mm) / 1000.0f, Interval_time);
         if (first_flag == 1)
             EstimatedAltitude.update(Altitude, Az, Interval_time);
         else

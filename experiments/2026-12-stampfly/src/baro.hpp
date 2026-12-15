@@ -1,4 +1,4 @@
-// BMP280 barometer on the shared I2C bus (Wire1). Gives the flight height (sensor.cpp).
+// BMP280 barometer on the shared I2C bus (Wire1). Confirms falls seen by the bottom ToF (sensor.cpp).
 #pragma once
 #include <stdint.h>
 
