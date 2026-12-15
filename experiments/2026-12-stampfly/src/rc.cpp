@@ -51,9 +51,9 @@
 // Tried: 0.14 too slow to react; 0.26 could not stop a sideways drift (black box flight 4, 2026-12-14).
 #define STICK_TILT_SCALE 0.32f
 #define STICK_EXPO       0.5f
-// Auto altitude: the target moves 0.4 m/s * Stick, so 0.5 = 0.2 m/s on the up/down buttons
+// Auto altitude: the target moves 0.4 m/s * Stick, so 0.75 = 0.3 m/s on the up/down buttons
 // (keep it above the stock 0.2 dead band). How far the target may run ahead: ALT_REF_LEAD.
-#define STICK_CLIMB_SCALE 0.5f
+#define STICK_CLIMB_SCALE 0.75f
 // STICK_ROLL_SIGN / STICK_PITCH_SIGN live in rc.hpp
 #define LOG_LINE_LEN    120
 #define LOG_QUEUE_LEN   24

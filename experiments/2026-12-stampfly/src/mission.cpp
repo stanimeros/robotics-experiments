@@ -25,9 +25,9 @@
 
 #define CLIMB_MS           3000
 #define TILT_KILL_DEG      60.0f
-#define CEILING_M          1.2f
+#define CEILING_M          1.8f
 #define MIN_TAKEOFF_VOLT   3.7f
-#define ALT_REF_CAP        1.0f
+#define ALT_REF_CAP        1.5f
 #define TOUCHDOWN_M        0.12f  // pilot going down and this close to whatever is below -> land on it
 #define TOUCHDOWN_LOOPS    100    // for 0.25 s
 #define MANUAL_MAX_MS      60000
