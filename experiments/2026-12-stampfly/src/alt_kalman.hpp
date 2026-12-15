@@ -72,11 +72,9 @@ class Alt_kalman {
     // Q
     float q1 = 0.1 * 0.1, q2 = (1.0) * (1.0);  // q1=1.0*1.0 q2=1.0*1.0
 
-    // R
-    // float R = 0.004*0.004;
-    float R = 0.004 * 0.004;
-
    public:
+    // R: height measurement noise (m^2). Stock 0.004^2 was for the ToF; the barometer sets its own.
+    float R = 0.004 * 0.004;
     // step
     float step = 1.0 / 400.0;
     // state

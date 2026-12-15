@@ -214,8 +214,6 @@ uint8_t Alt_flag       = 0;
 // 速度目標Z
 float Z_dot_ref = 0.0f;
 #define PILOT_VZ_MPS 0.4f  // climb/sink speed at full up/down button; raise for snappier
-#define HOLD_CLIMB_MAX_ERR 0.15f  // m: height hold climbs back from drift up to this; more = furniture, no climb
-#define HOLD_CLIMB_MPS     0.10f  // and only this fast
 
 // 高度目標
 const float Alt_ref0   = 0.5f;
@@ -1059,35 +1057,35 @@ void angle_control(void) {
         // Altitude Control PID
         // Still on the ground during the takeoff thrust ramp: keep the height loops empty. Otherwise they
         // pile up "too low" for ~2 s and the hop shoots to twice its height (black box flights 6-8: 0.4 -> 0.85 m).
-        if (Auto_takeoff_counter < 1000 && Altitude2 < 0.10f) {
+        if (Auto_takeoff_counter < 1000 && Clearance < 0.10f) {
             alt_pid.reset();
             z_dot_pid.reset();
         }
         alt_err = Alt_ref - Altitude2;
         if (Alt_flag >= 1) Z_dot_ref = alt_pid.update(alt_err, Interval_time);
         // Up/down buttons set the climb speed directly (the old way moved a target that the slow height loop
-        // chased: ~0.15 m/s and late). On release it holds where it is.
-        // No big automatic climb: the height is the distance to whatever is below, so over a bed it reads 0.6 m
-        // "too low" and holding it flew into the ceiling (black box v2 flight 4). Height hold may climb back
-        // only from small drift (HOLD_CLIMB_MAX_ERR, gently); a bigger jump is furniture and it just holds.
-        if (Mode == FLIGHT_MODE && !Hop_climbing) {
-            static bool was_moving = false;
-            const float z          = Stick_input[2];  // -1..1 from the app
-            const bool moving      = fabsf(z) >= 0.2f;
-            if (moving) {
+        // chased: ~0.15 m/s and late). On release it brakes to a stop and holds there.
+        static uint8_t state        = 0;  // 0 hold, 1 pilot, 2 braking
+        static uint16_t brake_loops = 0;
+        if (Mode != FLIGHT_MODE) state = 0;
+        if (Mode == FLIGHT_MODE) {
+            const float z                = Stick_input[2];  // -1..1 from the app
+            if (fabsf(z) >= 0.2f) {
+                state     = 1;
                 Z_dot_ref = PILOT_VZ_MPS * z;
                 if (z > 0 && Altitude2 >= ALT_REF_CAP) Z_dot_ref = 0.0f;
+            } else if (state == 1) {
+                state       = 2;
+                brake_loops = 0;
+            }
+            if (state == 2) {
+                Z_dot_ref = 0.0f;
+                if (fabsf(Alt_velocity) < 0.05f || ++brake_loops > 400) state = 0;  // stopped, or 1 s
+            }
+            if (state != 0) {
                 Alt_ref = Altitude2;
                 alt_pid.reset();
-            } else {
-                if (was_moving) {
-                    Alt_ref = Altitude2;
-                    alt_pid.reset();
-                }
-                if (Z_dot_ref > 0.0f)
-                    Z_dot_ref = (Alt_ref - Altitude2 < HOLD_CLIMB_MAX_ERR) ? fminf(Z_dot_ref, HOLD_CLIMB_MPS) : 0.0f;
             }
-            was_moving = moving;
         }
 
         if (Control_mode == ANGLECONTROL) {

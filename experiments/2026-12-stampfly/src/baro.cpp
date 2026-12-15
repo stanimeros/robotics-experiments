@@ -1,5 +1,4 @@
-// BMP280 barometer: pressure in normal mode, x16 oversampling, IIR filter x16 (Bosch "indoor navigation"
-// setting, ~26 Hz). Compensation formulas from the BMP280 datasheet, section 8.2 (integer version).
+// BMP280 barometer: pressure in normal mode, x16 oversampling, IIR filter x4 (~26 Hz). Compensation formulas from the BMP280 datasheet, section 8.2 (integer version).
 #include "baro.hpp"
 #include <Arduino.h>
 #include <Wire.h>
@@ -51,10 +50,12 @@ bool baro_init(void) {
     dig_P7 = (int16_t)u16(18);
     dig_P8 = (int16_t)u16(20);
     dig_P9 = (int16_t)u16(22);
-    write_reg(0xF5, 0x10);  // standby 0.5 ms, IIR filter x16
+    write_reg(0xF5, 0x08);  // standby 0.5 ms, IIR filter x4 (x16 lagged ~0.6 s)
     write_reg(0xF4, 0x57);  // temperature x2, pressure x16, normal mode
     return true;
 }
+
+bool baro_ok(void) { return Addr != 0; }
 
 void baro_update(void) {
     static uint8_t div = 0;

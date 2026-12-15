@@ -25,7 +25,7 @@
 
 #define CLIMB_MS           3000
 #define TILT_KILL_DEG      60.0f
-#define CEILING_M          1.5f  // distance to whatever is below (no floor height over furniture)
+#define CEILING_M          1.5f  // above the takeoff floor (barometer)
 #define MIN_TAKEOFF_VOLT   3.7f
 #define TOUCHDOWN_M        0.12f  // pilot going down and this close to whatever is below -> land on it
 #define TOUCHDOWN_LOOPS    100    // for 0.25 s
@@ -48,7 +48,6 @@ static volatile uint8_t Request  = REQ_NONE;
 static volatile float P_alt      = 0.60f;
 static volatile float P_hover    = 15.0f;  // untouched hop hovers this long, then lands. Any control = manual (no time limit)
 static uint32_t Flight_start_ms  = 0;
-volatile bool Hop_climbing        = false;  // takeoff climb under way: the only automatic climb
 static uint8_t Last_mode         = 255;
 static volatile bool Manual      = false;
 static int Trim_count            = -1;  // -1 idle, else loops spent parked since calibration started
@@ -127,7 +126,6 @@ static void start_flight(void) {
     Mode            = FLIGHT_MODE;
     Alt_ref         = P_alt;
     Flight_start_ms = millis();
-    Hop_climbing    = true;
     link_log('I', "takeoff: hop to %.2f m, hover %.0f s", (float)P_alt, (float)P_hover);
 }
 
@@ -199,8 +197,6 @@ void mission_update(void) {
     } else if (airborne && tilt_deg() > TILT_KILL_DEG) {
         kill("tilt over 60 deg");
     } else if (Mode == FLIGHT_MODE) {
-        if (Hop_climbing && (millis() - Flight_start_ms > CLIMB_MS || Altitude2 > Alt_ref - 0.05f))
-            Hop_climbing = false;
         if (req == REQ_LAND)
             land("land command");
         else if (!rc_isconnected())

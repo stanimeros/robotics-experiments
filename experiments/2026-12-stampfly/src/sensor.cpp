@@ -66,6 +66,13 @@ volatile float Altitude        = 0.0f;
 volatile float Altitude2       = 0.0f;
 volatile float Clearance       = 0.0f;  // real distance to whatever is below (m), furniture included
 
+// Height comes from the barometer: height above the takeoff floor, whatever is below (bed, table).
+// The bottom ToF only gives Clearance, the space under the drone (touchdown, landing, takeoff).
+// Pressure to height: 1 Pa = 0.085 m near sea level. The ground pressure follows the reading while
+// not flying, so each takeoff starts at 0. Without a barometer it falls back to the ToF.
+#define BARO_M_PER_PA 0.085f
+#define BARO_R        (0.05f * 0.05f)  // barometer noise ~5 cm, for the height Kalman filter
+static float Baro_ground_pa = 0.0f;
 volatile float Alt_velocity    = 0.0f;
 volatile float Az              = 0.0;
 volatile float Az_bias         = 0.0;
@@ -151,7 +158,7 @@ void sensor_init() {
     Drone_ahrs.begin(400.0);
     ina3221.begin(&Wire1);
     ina3221.reset();
-    baro_init();
+    if (baro_init()) EstimatedAltitude.R = BARO_R;
     voltage_filter.set_parameter(0.005, 0.0025);
 
     uint16_t cnt = 0;
@@ -334,7 +341,16 @@ float sensor_read(void) {
             dcnt++;
 
         Clearance = (float)Range / 1000.0f;
-        Altitude  = alt_filter.update((float)Range / 1000.0f, Interval_time);
+        float height = (float)Range / 1000.0f;
+        if (baro_ok() && Baro_pa > 0.0f) {
+            const bool airborne = Mode == FLIGHT_MODE || Mode == AUTO_LANDING_MODE || Mode == FLIP_MODE;
+            if (Baro_ground_pa == 0.0f)
+                Baro_ground_pa = Baro_pa;
+            else if (!airborne)
+                Baro_ground_pa += (Baro_pa - Baro_ground_pa) * 0.01f;
+            height = (Baro_ground_pa - Baro_pa) * BARO_M_PER_PA;
+        }
+        Altitude  = alt_filter.update(height, Interval_time);
         if (first_flag == 1)
             EstimatedAltitude.update(Altitude, Az, Interval_time);
         else

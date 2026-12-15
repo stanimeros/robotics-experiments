@@ -345,6 +345,6 @@ void blackbox_init(void) {
     }
     Next_seq = newest + 1;
     link_log('I', "black box: %lu s of flight at %d Hz in RAM, %lu flights stored, barometer %s",
-             (unsigned long)(Ring_cap / SAMPLE_HZ), SAMPLE_HZ, (unsigned long)n, Baro_pa > 0 ? "ok" : "missing");
+             (unsigned long)(Ring_cap / SAMPLE_HZ), SAMPLE_HZ, (unsigned long)n, baro_ok() ? "ok" : "missing");
     xTaskCreatePinnedToCore(task_blackbox, "TaskBlackbox", 1024 * 6, NULL, 1, NULL, 0);
 }
