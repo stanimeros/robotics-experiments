@@ -13,5 +13,5 @@ final Map<String, Widget Function(RoboLinkDevice)> deviceViews = {
 Widget buildDeviceView(RoboLinkDevice device) {
   final builder = deviceViews[device.manifest?.type];
   if (builder != null) return builder(device);
-  return Center(child: Text('No controller for "${device.manifest?.type}"', style: Hud.label()));
+  return Center(child: Text('NO CONTROLLER FOR "${device.manifest?.type}"', style: Hud.label()));
 }

@@ -28,11 +28,11 @@ class EventTicker extends StatelessWidget {
         height: 30,
         child: Center(
           child: Text(
-            e?.text ?? '',
+            (e?.text ?? '').toUpperCase(),
             textAlign: TextAlign.center,
             maxLines: 2,
             overflow: TextOverflow.ellipsis,
-            style: Hud.label(color).copyWith(height: 1.25),
+            style: Hud.label(color).copyWith(letterSpacing: 1, height: 1.25),
           ),
         ),
       ),

@@ -5,13 +5,33 @@ import 'package:material_ui/material_ui.dart';
 
 import 'theme.dart';
 
-/// Plain background.
+/// Plain background with a light square grid.
 class HudBackground extends StatelessWidget {
   const HudBackground({super.key, required this.child});
   final Widget child;
 
   @override
-  Widget build(BuildContext context) => ColoredBox(color: Hud.bg, child: child);
+  Widget build(BuildContext context) => CustomPaint(painter: _GridPainter(), child: child);
+}
+
+class _GridPainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    canvas.drawRect(Offset.zero & size, Paint()..color = Hud.bg);
+    final grid = Paint()
+      ..color = Colors.white.withValues(alpha: 0.04)
+      ..strokeWidth = 1;
+    const step = 28.0;
+    for (var x = 0.0; x < size.width; x += step) {
+      canvas.drawLine(Offset(x, 0), Offset(x, size.height), grid);
+    }
+    for (var y = 0.0; y < size.height; y += step) {
+      canvas.drawLine(Offset(0, y), Offset(size.width, y), grid);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
 
 /// Flat rounded card.
@@ -346,24 +366,99 @@ class _PressButtonState extends State<PressButton> {
   }
 }
 
-/// Spinner with a caption. Used while scanning and while connecting.
-class RadarLoader extends StatelessWidget {
+/// Radar sweep with a caption. Used while scanning and while connecting.
+class RadarLoader extends StatefulWidget {
   const RadarLoader({super.key, required this.label, this.color = Hud.cyan, this.size = 140});
   final String label;
   final Color color;
-  final double size; // kept for callers
+  final double size;
+
+  @override
+  State<RadarLoader> createState() => _RadarLoaderState();
+}
+
+class _RadarLoaderState extends State<RadarLoader> with SingleTickerProviderStateMixin {
+  late final AnimationController _c = AnimationController(vsync: this, duration: const Duration(milliseconds: 1800))
+    ..repeat();
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        SizedBox.square(dimension: 32, child: CircularProgressIndicator(strokeWidth: 2.5, color: color)),
-        const SizedBox(height: 16),
-        Text(label, style: Hud.label(Hud.dim).copyWith(fontSize: 14)),
+        RepaintBoundary(
+          child: CustomPaint(
+            size: Size.square(widget.size),
+            painter: _RadarPainter(_c, widget.color),
+          ),
+        ),
+        const SizedBox(height: 20),
+        FadeTransition(
+          opacity: Tween(begin: 0.4, end: 1.0).animate(CurvedAnimation(parent: _c, curve: const _Pulse())),
+          child: Text(widget.label.toUpperCase(), style: Hud.label(widget.color).copyWith(letterSpacing: 2)),
+        ),
       ],
     );
   }
+}
+
+/// 0 → 1 → 0 over one cycle.
+class _Pulse extends Curve {
+  const _Pulse();
+  @override
+  double transformInternal(double t) => 1 - (2 * t - 1).abs();
+}
+
+class _RadarPainter extends CustomPainter {
+  _RadarPainter(this.anim, this.color) : super(repaint: anim);
+  final Animation<double> anim;
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final c = size.center(Offset.zero);
+    final r = size.shortestSide / 2;
+    final t = anim.value;
+    final stroke = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1;
+
+    // Static rings and crosshair
+    for (final f in [1.0, 0.66, 0.33]) {
+      canvas.drawCircle(c, r * f, stroke..color = color.withValues(alpha: 0.18));
+    }
+    canvas.drawLine(c.translate(-r, 0), c.translate(r, 0), stroke..color = color.withValues(alpha: 0.12));
+    canvas.drawLine(c.translate(0, -r), c.translate(0, r), stroke);
+
+    // Expanding ping
+    canvas.drawCircle(c, r * t, stroke..color = color.withValues(alpha: 0.5 * (1 - t))..strokeWidth = 2);
+
+    // Rotating sweep with a fading tail
+    final angle = 2 * 3.141592653589793 * t;
+    final rect = Rect.fromCircle(center: c, radius: r);
+    canvas.drawCircle(
+      c,
+      r,
+      Paint()
+        ..shader = SweepGradient(
+          colors: [color.withValues(alpha: 0), color.withValues(alpha: 0.35)],
+          stops: const [0.75, 1.0],
+          transform: GradientRotation(angle - 3.141592653589793 / 2),
+        ).createShader(rect),
+    );
+    final tip = c + Offset.fromDirection(angle - 3.141592653589793 / 2, r);
+    canvas.drawLine(c, tip, Paint()..color = color..strokeWidth = 2..strokeCap = StrokeCap.round);
+    canvas.drawCircle(c, 3, Paint()..color = color);
+  }
+
+  @override
+  bool shouldRepaint(covariant _RadarPainter old) => old.color != color;
 }
 
 /// Page route that fades in with a slight zoom.

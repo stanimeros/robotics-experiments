@@ -198,9 +198,9 @@ class _BluetoothNotice extends StatelessWidget {
       children: [
         Icon(icon, color: Hud.amber, size: 40),
         const SizedBox(height: 16),
-        Text(title, style: Hud.value(size: 18)),
+        Text(title.toUpperCase(), style: Hud.value(size: 18).copyWith(letterSpacing: 1.5)),
         const SizedBox(height: 6),
-        Text(detail, textAlign: TextAlign.center, style: Hud.label().copyWith(fontSize: 14)),
+        Text(detail.toUpperCase(), textAlign: TextAlign.center, style: Hud.label().copyWith(letterSpacing: 1)),
         if (action != null) ...[
           const SizedBox(height: 20),
           SizedBox(width: 180, child: GlowButton(label: action!, color: Hud.cyan, height: 48, onPressed: onAction)),
