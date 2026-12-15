@@ -3,8 +3,10 @@
 
 The drone must be on, parked, and on the same WiFi as the Mac (src/secrets.h). It keeps the last
 ~10 flights in flash, so this works any time later, e.g. after flying outdoors without WiFi.
-Flights already pulled are skipped. The drone restarts its flight numbers when the record format changes,
-so files are named by format: flight-NNNN (v1), v2-flight-NNNN, v3-flight-NNNN. Standard library only.
+Files go to logs/blackbox/vN/flight-NNNN.*, one folder per record format (the drone restarts its flight
+numbers when the format changes). A flight already pulled (same bytes) is skipped; a different flight under a
+number already taken (e.g. after the drone's flash was wiped) is kept as flight-NNNN-b, -c, ... Never overwrites.
+Standard library only.
 
     python3 tools/pull_blackbox.py                 # from stampfly.local
     python3 tools/pull_blackbox.py --host 192.168.1.42
@@ -101,9 +103,15 @@ def main() -> None:
             print(f"flight {fl['seq']}: short download ({len(raw)} of {fl['bytes']} bytes), skipped")
             continue
         version = HEADER.unpack_from(raw)[1]
-        stem = OUT_DIR / (f"flight-{fl['seq']:04d}" if version == 1 else f"v{version}-flight-{fl['seq']:04d}")
+        folder = OUT_DIR / f"v{version}"
+        folder.mkdir(exist_ok=True)
+        stem, suffix = None, ""
+        for suffix in [""] + [f"-{c}" for c in "bcdefghijklmnopqrstuvwxyz"]:
+            stem = folder / f"flight-{fl['seq']:04d}{suffix}"
+            if not stem.with_suffix(".bin").exists() or stem.with_suffix(".bin").read_bytes() == raw:
+                break
         if stem.with_suffix(".bin").exists():
-            continue
+            continue  # already pulled
         stem.with_suffix(".bin").write_bytes(raw)
         print(decode(raw, stem), "->", stem.with_suffix(".csv").relative_to(OUT_DIR.parent.parent))
 

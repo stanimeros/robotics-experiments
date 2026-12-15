@@ -1,4 +1,4 @@
-"""Load StampFly black box flights (logs/blackbox/v3-*.csv) as tidy arrays in SI units.
+"""Load StampFly black box flights (logs/blackbox/v3/, v4/ ...) as tidy arrays in SI units.
 
 The recorder runs at ~21 Hz (400 Hz / 16 with timer jitter), with occasional gaps while WiFi/BLE are busy.
 Everything here works on the FLY segments only, split at gaps so derivatives never cross one.
@@ -15,14 +15,14 @@ MOTORS = ["m_fr", "m_fl", "m_rr", "m_rl"]
 GAP_S = 0.08  # longer than this between samples starts a new segment
 
 
-def flight_files(pattern="v3-flight-*.csv"):
+def flight_files(pattern="v[34]/flight-*.csv"):
     return [f for f in sorted(glob.glob(str(LOG_DIR / pattern))) if not f.endswith("-events.csv")]
 
 
 def load(path):
     """One flight as a DataFrame with SI columns added (rad, rad/s, m/s^2, duty 0..1)."""
     d = pd.read_csv(path)
-    d["flight"] = pathlib.Path(path).stem
+    d["flight"] = f"{pathlib.Path(path).parent.name}/{pathlib.Path(path).stem}"
     for c in ["roll", "pitch", "yaw"]:
         d[c + "_rad"] = np.radians(d[c])
     for c in ["p", "q", "r"]:
@@ -62,7 +62,7 @@ def segments(d, modes=("FLY",), min_len=20):
     return [fly.iloc[i].reset_index(drop=True) for i in idx if len(i) >= min_len]
 
 
-def all_segments(pattern="v3-flight-*.csv", modes=("FLY",)):
+def all_segments(pattern="v[34]/flight-*.csv", modes=("FLY",)):
     out = []
     for f in flight_files(pattern):
         for k, s in enumerate(segments(load(f), modes)):
