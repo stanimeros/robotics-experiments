@@ -25,7 +25,6 @@
 
 #define CLIMB_MS           3000
 #define TILT_KILL_DEG      60.0f
-#define CEILING_M          1.5f  // above the takeoff floor (ToF + surface changes)
 #define MIN_TAKEOFF_VOLT   3.7f
 #define TOUCHDOWN_M        0.12f  // pilot going down and this close to whatever is below -> land on it
 #define TOUCHDOWN_LOOPS    100    // for 0.25 s
@@ -203,8 +202,6 @@ void mission_update(void) {
             land("link lost");
         else if (!Manual && millis() - Flight_start_ms > CLIMB_MS + (uint32_t)(P_hover * 1000.0f))
             land("hop complete");
-        else if (Altitude2 > CEILING_M)
-            land("above ceiling");
         else if (touchdown())
             land("touched down");
         else if (Under_voltage_flag >= UNDER_VOLTAGE_COUNT)

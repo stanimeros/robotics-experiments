@@ -213,6 +213,7 @@ uint8_t Alt_flag       = 0;
 
 // 速度目標Z
 float Z_dot_ref = 0.0f;
+#define LIMIT_SINK_MPS 0.15f  // gentle sink back inside the limits
 #define PILOT_VZ_MPS 0.4f  // climb/sink speed at full up/down button; raise for snappier
 
 // 高度目標
@@ -1085,6 +1086,18 @@ void angle_control(void) {
             if (state != 0) {
                 Alt_ref = Altitude2;
                 alt_pid.reset();
+            }
+            // Limits: above the ceiling, too far from what is below for the ToF, or the ToF lost it
+            // (v3 flight 4 ended 1.5 m over the floor with no reading): sink gently, no landing.
+            // Too close to what is below (and the pilot is not taking it down): no further sinking.
+            // Once back inside, it holds where it is. These also bound a wrong surface catch.
+            // (Targets only move toward safety: the takeoff hop starts under CLEARANCE_MIN_M and keeps its 0.6 m.)
+            if (Altitude2 > CEILING_M || Clearance > CLEARANCE_MAX_M || RawRange == 0) {
+                if (Z_dot_ref > -LIMIT_SINK_MPS) Z_dot_ref = -LIMIT_SINK_MPS;
+                if (Alt_ref > Altitude2) Alt_ref = Altitude2;
+            } else if (Clearance < CLEARANCE_MIN_M && z > -0.2f) {
+                if (Z_dot_ref < LIMIT_SINK_MPS) Z_dot_ref = LIMIT_SINK_MPS;
+                if (Alt_ref < Altitude2) Alt_ref = Altitude2;
             }
         }
 

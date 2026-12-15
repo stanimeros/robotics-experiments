@@ -81,6 +81,8 @@ volatile float Clearance       = 0.0f;  // real distance to whatever is below (m
                                 // 250/200 caught 3, 3 false (fast overshoots the barometer lags); 200/150: 13 false
 #define CHECK_SETTLE     105     // samples (~3.5 s) after the motors start: takeoff prop wash settled
 #define CHECK_MIN_RANGE  150     // below this: ground effect, landing, touchdown
+#define CHECK_FOLLOW     15      // after a catch, follow the rest of the edge for up to ~0.5 s (v3 flight 4:
+                                 // catching only part of each step left ~0.2 m per crossing, adding up to 0.5 m)
 static int16_t Surface_offset_mm = 0;
 static float Baro_smooth_mm      = 0.0f;  // barometer height, smoothed (only changes are used)
 volatile float Alt_velocity    = 0.0f;
@@ -348,13 +350,34 @@ float sensor_read(void) {
                 {
                     static int16_t tof[CHECK_WINDOW + 1];  // [0] newest
                     static float baro[CHECK_WINDOW + 1];
-                    static uint8_t n         = 0;
+                    static uint8_t n           = 0;
                     static uint16_t airborne_n = 0;
-                    const bool airborne = Mode == FLIGHT_MODE && baro_ok();  // not landing: that descent is real
+                    static uint8_t follow      = 0;  // samples left following an edge
+                    static int16_t tof_d, off_a, off_d, prev;  // edge start offset; ToF and offset at the catch
+                    static uint8_t still = 0;
+                    // Landing too: a ToF jump or dropout while landing made a hard landing (v3 flight 4)
+                    const bool airborne = (Mode == FLIGHT_MODE || Mode == AUTO_LANDING_MODE) && baro_ok();
                     if (!airborne) {
                         Surface_offset_mm = 0;
                         n                 = 0;
                         airborne_n        = 0;
+                        follow            = 0;
+                    } else if (follow > 0) {
+                        // The rest of the edge: the drone holds its height now (the estimate did not jump), so
+                        // what the ToF still slides is the surface. ToF only: the barometer's prop-wash error
+                        // moves with the motors right at the edge. Ends once the ToF settles.
+                        follow--;
+                        if (Range >= CHECK_MIN_RANGE) {
+                            still             = abs(Range - prev) < 20 ? still + 1 : 0;
+                            prev              = Range;
+                            Surface_offset_mm = constrain(off_d - (Range - tof_d), -1000, 1000);
+                        }
+                        if (still >= 3) follow = 0;
+                        if (follow == 0) {
+                            link_log('I', "surface below changed: %+.2f m, height kept",
+                                     (Surface_offset_mm - off_a) / 1000.0f);
+                            n = 0;
+                        }
                     } else {
                         if (airborne_n < 0xFFFF) airborne_n++;
                         for (int i = CHECK_WINDOW; i > 0; i--) {
@@ -371,10 +394,14 @@ float sensor_read(void) {
                             const float unconf = d_tof - d_baro;
                             if (fabsf(d_tof) > CHECK_MIN_MM && fabsf(unconf) > CHECK_UNCONF_MM &&
                                 fabsf(d_baro) < 0.5f * fabsf(d_tof)) {
-                                Surface_offset_mm = constrain(Surface_offset_mm - (int)unconf, -1000, 1000);
-                                n                 = 1;  // measure the rest from here
-                                link_log('I', "surface below changed: %+.2f m (barometer %+.2f m), height kept",
-                                         -d_tof / 1000.0f, d_baro / 1000.0f);
+                                // From the start of the window: the whole edge so far, then follow the rest
+                                off_a             = Surface_offset_mm;
+                                Surface_offset_mm = constrain(off_a - (int)unconf, -1000, 1000);
+                                off_d             = Surface_offset_mm;
+                                tof_d             = Range;
+                                prev              = Range;
+                                still             = 0;
+                                follow            = CHECK_FOLLOW;
                             }
                         }
                     }
