@@ -17,6 +17,7 @@
 #include "sensor.hpp"
 #include "rc.hpp"
 #include "blackbox.hpp"
+#include "baro.hpp"
 
 #define REQ_NONE    0
 #define REQ_TAKEOFF 1
@@ -26,6 +27,11 @@
 #define CLIMB_MS           3000
 #define TILT_KILL_DEG      60.0f
 #define MIN_TAKEOFF_VOLT   3.7f
+// Height sensor failsafes (fw 0.6.1 flew with a frozen bottom ToF: it read 'on the floor', climbed ~3 m, and the
+// landing then saw 'touched down' and cut the motors at height). The barometer is independent of the ToF.
+#define TOF_FRESH_MS       200   // takeoff needs a bottom ToF reading this recent
+#define TOF_STALE_MS       300   // in flight, no reading for this long -> land (not trusting the ToF's touchdown)
+#define BARO_CEILING_M     2.0f  // barometer says this far above the takeoff point -> land
 #define TOUCHDOWN_M        0.12f  // pilot going down and this close to whatever is below -> land on it
 #define TOUCHDOWN_LOOPS    100    // for 0.25 s
 #define FRONT_STOP_MM      400
@@ -71,10 +77,17 @@ static float tilt_deg(void) {
 }
 
 // Pilot is holding down and it is about to touch the floor, a bed or a table
+bool tof_fresh(uint32_t max_ms) { return millis() - Tof_last_ms < max_ms; }
+
+static float Baro_takeoff_pa = 0.0f;
+static float baro_climb_m(void) {  // height above the takeoff point from the barometer alone (0 if unknown)
+    return (Baro_takeoff_pa > 0.0f && Baro_pa > 0.0f) ? (Baro_takeoff_pa - Baro_pa) * 0.085f : 0.0f;
+}
+
 static bool touchdown(void) {
     static uint16_t count = 0;
     const bool going_down = Stick_input[2] <= -0.2f && millis() - Flight_start_ms > CLIMB_MS;
-    count = (going_down && Clearance < TOUCHDOWN_M) ? count + 1 : 0;
+    count = (going_down && Clearance < TOUCHDOWN_M && tof_fresh(TOF_STALE_MS)) ? count + 1 : 0;
     return count >= TOUCHDOWN_LOOPS;
 }
 
@@ -122,6 +135,7 @@ static void start_flight(void) {
     for (int i = 0; i < 20; i++) ahrs_reset();
     Stick[AILERON] = Stick[ELEVATOR] = Stick[THROTTLE] = Stick[RUDDER] = 0;
     Manual          = false;
+    Baro_takeoff_pa = Baro_pa;
     Mode            = FLIGHT_MODE;
     Alt_ref         = P_alt;
     Flight_start_ms = millis();
@@ -168,6 +182,8 @@ static void calibration_update(void) {
         link_log('W', "takeoff cancelled: no heartbeat");
     else if (Voltage < MIN_TAKEOFF_VOLT)
         link_log('W', "takeoff cancelled: battery %.2f V", (float)Voltage);
+    else if (!tof_fresh(TOF_FRESH_MS))
+        link_log('E', "takeoff cancelled: height sensor (bottom ToF) silent");
     else
         start_flight();
 }
@@ -202,6 +218,10 @@ void mission_update(void) {
             land("link lost");
         else if (!Manual && millis() - Flight_start_ms > CLIMB_MS + (uint32_t)(P_hover * 1000.0f))
             land("hop complete");
+        else if (!tof_fresh(TOF_STALE_MS))
+            land("height sensor silent");
+        else if (baro_climb_m() > BARO_CEILING_M)
+            land("barometer: over 2 m above takeoff");
         else if (touchdown())
             land("touched down");
         else if (Under_voltage_flag >= UNDER_VOLTAGE_COUNT)
@@ -213,6 +233,8 @@ void mission_update(void) {
             link_log('W', "takeoff refused: no heartbeat");
         else if (Voltage < MIN_TAKEOFF_VOLT)
             link_log('W', "takeoff refused: battery %.2f V", (float)Voltage);
+        else if (!tof_fresh(TOF_FRESH_MS))
+            link_log('E', "takeoff refused: height sensor (bottom ToF) silent");
         // No tilt check here: a bad gyro offset makes the estimate drift, and the calibration below
         // is what fixes it. calibration_update() refuses takeoff if it is really tilted (TRIM_MAX_DEG).
         else if (Takeoff_pending || Trim_count >= 0)

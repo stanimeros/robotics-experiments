@@ -52,7 +52,8 @@ def decode(raw: bytes, stem: pathlib.Path) -> str:
     magic, version, sample_size, rate, flags, seq, n, ev_len, t0, fw, spare = HEADER.unpack_from(raw)
     fast_size, fast_rate, fast_n, fast_t0, fast_t1 = FAST_HDR.unpack_from(spare)
     # Real sample spacing: t0..t1 when recorded; before 0.4.4 only t0, at the measured ~165 Hz (loop ~330 Hz, not 400)
-    fast_dt = (fast_t1 - fast_t0) / 1000 / (fast_n - 1) if fast_t1 > fast_t0 and fast_n > 1 else 1 / (fast_rate * 0.82)
+    fast_dt = ((fast_t1 - fast_t0) / 1000 / (fast_n - 1) if fast_t1 > fast_t0 and fast_n > 1
+               else 1 / (fast_rate * 0.82) if fast_rate else 0.0)
     if not fast_t1 and fast_n:
         fast_t0 = fast_t0 + (fast_n - 1) * (1000 / fast_rate - 1000 * fast_dt)  # t0 was computed at the nominal rate
     fmt = {SAMPLE_V1.size: SAMPLE_V1, SAMPLE_V2.size: SAMPLE_V2, SAMPLE_V3.size: SAMPLE_V3, SAMPLE_V4.size: SAMPLE_V4, SAMPLE.size: SAMPLE}.get(sample_size)

@@ -869,11 +869,14 @@ uint8_t auto_landing(void) {
     {
         Thrust0 = Thrust0 * 0.9999;
     }
-    if (Clearance < 0.15)  // 地面効果で降りなかった場合対策 (Clearance: also lands on top of a bed)
+    // The ToF's distance only counts while it is reading (fw 0.6.1 cut the motors at ~3 m on a frozen 16 mm)
+    const bool tof_ok = tof_fresh(300);
+    if (tof_ok && Clearance < 0.15)  // 地面効果で降りなかった場合対策 (Clearance: also lands on top of a bed)
     {
         Thrust0 = Thrust0 * 0.999;
     }
-    if (Clearance < 0.1) {
+    // Without the ToF: the slow thrust decay above keeps it sinking; touchdown when the thrust is well below hover
+    if ((tof_ok && Clearance < 0.1) || (!tof_ok && Thrust0 < 0.6f * hover_duty(Voltage))) {
         flag          = 1;
         Landing_state = 0;
     } else

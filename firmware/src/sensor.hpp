@@ -78,6 +78,7 @@ extern volatile int16_t RawRange;
 extern volatile int16_t Range;
 extern volatile float Altitude;
 extern volatile float Altitude2;   // room height (furniture steps removed), what the height hold uses
+extern volatile uint32_t Tof_last_ms;  // millis() of the last bottom ToF reading
 extern volatile float Clearance;   // real distance to whatever is below; touchdown and landing use this
 extern volatile float Alt_velocity;
 extern volatile uint8_t Alt_control_ok;

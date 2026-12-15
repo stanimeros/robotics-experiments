@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
+bool tof_fresh(uint32_t max_ms);  // a bottom ToF reading within max_ms
 #define CEILING_M   1.5f  // above this (takeoff floor) it sinks gently back, see flight_control.cpp
 #define CLEARANCE_MIN_M 0.2f  // and never closer than this unless the pilot holds down
 #define CLEARANCE_MAX_M 1.1f  // never further than this from whatever is below: the ToF's reliable range
