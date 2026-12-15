@@ -40,6 +40,16 @@ TILT_CRASH = np.radians(60)     # mission.cpp kills the motors past this
 # +-10 deg within 0.7 s, which this sim reproduces with 12-18 ms extra (its output is applied a loop late, plus ESC,
 # IMU and attitude filter delays the PID never showed). Training draws each drone's delay and motor lag at random.
 MAX_DELAY_LOOPS = 12
+# Floor (end-to-end training: take off and land; off unless self.floor is set). The drone rests on its legs with the
+# bottom ToF reading Z_REST (black box at rest: 12-25 mm). Ground effect as gym-pybullet-drones / Cheeseman-Bennett:
+# thrust / (1 - (R / 4z)^2), small for StampFly's ~4 cm props. Touching down faster than HARD_LANDING or tilted more
+# than TIP_TILT is a crash (it bounces or falls over).
+Z_REST, R_PROP = 0.025, 0.02
+HARD_LANDING, TIP_TILT = 2.0, np.radians(30)  # the real landing cuts the motors at 0.1 m and drops at ~1.2 m/s, fine
+# Near the floor the real ToF lags: on takeoff it sat at 30-43 mm while the drone was already climbing (v4-v5 PID
+# takeoffs: the sim with the logged thrust leaves the floor 0.14-0.23 s before the ToF shows it). Each drone gets a
+# blind height (BLIND) below which its height reading stays at the resting value.
+BLIND = (0.03, 0.07)
 
 
 def stick_tilt_ref(x):
@@ -66,6 +76,8 @@ class Sim3D(sim.Sim):
             self.duty_prev = np.zeros((n, 4))
             self.rot_noise = np.zeros((n, 3))
             self.delay = np.zeros(n, int)
+            self.on_ground = np.zeros(n, bool)
+            self.blind = np.zeros(n)
             self.dbuf = np.zeros((n, MAX_DELAY_LOOPS + 1, 4))
         super().reset(m)
         k = m.sum()
@@ -85,6 +97,7 @@ class Sim3D(sim.Sim):
         self.k_mot[m] = self.rng.uniform(0.94, 1.06, (k, 4)) if self.randomize else 1.0
         self.rot_tau[m] = self._u(0.015, 0.04, m, 0.025)  # motor lag for the differences (fitted ~20 ms + delay)
         # delay_range = (lo, hi) loops of extra delay, set by whoever runs the sim (default none); slow motors with it
+        self.blind[m] = self.rng.uniform(*BLIND, k) if self.randomize else np.mean(BLIND)
         lo, hi = getattr(self, "delay_range", (0, 0))
         self.delay[m] = self.rng.integers(lo, hi + 1, k)
         if hi > 0:
@@ -152,6 +165,12 @@ class Sim3D(sim.Sim):
             self.p += pd * h
             self.q += qd * h
             self.r += rd * h
+            if getattr(self, "floor", False) and self.on_ground.any():
+                g = self.on_ground  # on its legs: no rotation, level, not sliding
+                self.p[g] = self.q[g] = self.r[g] = 0
+                self.roll[g] *= 0.9
+                self.pitch[g] *= 0.9
+                self.u[g] = self.v[g] = 0
             # Euler ZYX kinematics
             cr, sr, cp, tp = np.cos(self.roll), np.sin(self.roll), np.cos(self.pitch), np.tan(self.pitch)
             self.roll += (self.p + (self.q * sr + self.r * cr) * tp) * h
@@ -178,7 +197,9 @@ class Sim3D(sim.Sim):
     def _z_step(self, h, v):
         """sim.Sim.step's height part for one substep of length h, with the thrust already in self.ue."""
         u_h = hover_duty(v) * v * self.u_h
-        a = G * (np.maximum(self.ue / u_h, 0) ** self.ex * np.cos(self.roll) * np.cos(self.pitch) - 1) - self.drag * self.vz
+        floor = getattr(self, "floor", False)
+        ge = 1 / (1 - (R_PROP / (4 * np.maximum(self.z, Z_REST))) ** 2) if floor else 1.0
+        a = G * (np.maximum(self.ue / u_h, 0) ** self.ex * ge * np.cos(self.roll) * np.cos(self.pitch) - 1) - self.drag * self.vz
         self.air += (-self.air * h + self.air_sd * np.sqrt(2 * self.air_tau * h) * self.rng.normal(0, 1, self.n)) / self.air_tau
         a += self.air + self.rng.normal(0, 0.5, self.n)
         if self.hits:
@@ -196,14 +217,26 @@ class Sim3D(sim.Sim):
         self.vz += a * h
         self.z += self.vz * h
         self.t += h
+        landed_hard = np.zeros(self.n, bool)
+        if floor:
+            touch = self.z <= Z_REST
+            arriving = touch & ~self.on_ground
+            tilt = np.arccos(np.clip(np.cos(self.roll) * np.cos(self.pitch), -1, 1))
+            landed_hard = arriving & ((self.vz < -HARD_LANDING) | (tilt > TIP_TILT))
+            self.z = np.maximum(self.z, Z_REST)
+            self.vz = np.where(touch, np.maximum(self.vz, 0), self.vz)
+            self.on_ground = touch & (a <= 0)  # pushed into the floor: resting; thrust above weight lifts off
         kk = self.noise_k
         self.zn += (self.rng.normal(0, 0.01, self.n) * kk - self.zn) * h / 0.05
         self.steps = getattr(self, "steps", 0) + 1
         fresh = self.steps % np.maximum((self.tof_per * self.loop_hz * SUB / 400).astype(int), 1) == 0
-        self.z_est = np.where(fresh, self.z + self.zn, self.z_est)
+        z_read = np.where(floor & (self.z < self.blind), Z_REST + self.zn * 0.5, self.z + self.zn) if floor else self.z + self.zn
+        self.z_est = np.where(fresh, z_read, self.z_est)
         self.vz_est += (self.vz - self.vz_est) * h / self.vz_tau
         self.vz_est_n = self.vz_est + self.rng.normal(0, 0.03, self.n) * kk
         self.v_oc -= 0.0006 * h
+        if floor:
+            return landed_hard | (self.z > 2.5)
         return (self.z < 0.03) | (self.z > 2.5)
 
 

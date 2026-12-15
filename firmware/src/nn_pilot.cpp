@@ -112,6 +112,10 @@ static void supervise(void) {
     if (climbed) {
         Nn_active = 1;
         Nn_used   = true;
+        // Start like every training episode: integrals at zero, heading held from here. Standing by during the PID's
+        // slow climb wound the height integral up (flights 10-11) and it took over asking for full thrust.
+        Integ = Ir = Ip = Iy = 0;
+        Yaw_hold = Yaw_angle;
         Active_since = now;
         Sat_since    = 0;
         link_log('I', "NN pilot in control (%s), until landing", NN_P_NAME);

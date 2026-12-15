@@ -44,6 +44,46 @@ YAW_I_TAU = 1.0        # s, heading error integral
 # network's output one loop late. Real wobble under h4 (flights 8-9: 153-188 deg/s) matches this sim at 9-12 ms;
 # the real PID (14 deg/s) matches it at 0. Up to 5 loops (15 ms) covers it with margin.
 DELAY = (1, 5)
+
+# End to end (PILOT_E2E=1): every episode starts on the floor. Take-off and landing are inputs the network already
+# knows: take-off = up held (0.4 m/s) until a random height, landing = down held at the firmware's landing speed;
+# below CUT_M the firmware cuts the motors (auto_landing), and the drone resting there scores 1 per step.
+E2E = __import__("os").environ.get("PILOT_E2E", "0") == "1"
+E2E_S = 16.0
+TAKE_ALT = (0.5, 0.8)
+LAND_AT = (5.0, 8.0)
+LAND_STICK = -0.75    # x PILOT_VZ 0.4 = 0.3 m/s down (the PID lands at 0.15: too slow from 1 m)
+CUT_M = 0.10
+TAKEOFF, FLYING, LANDING, LANDED = 0, 1, 2, 3
+
+
+def e2e_start(s, m, rng):
+    """Drones m: on the floor, motors about to start, phase TAKEOFF."""
+    if not hasattr(s, "phase"):
+        s.phase, s.take_alt, s.land_at = np.zeros(s.n, int), np.zeros(s.n), np.zeros(s.n)
+    s.floor = True
+    k = m.sum()
+    s.z[m], s.vz[m], s.z_est[m], s.vz_est[m] = S.Z_REST, 0, S.Z_REST, 0
+    s.on_ground[m] = True
+    for a in ("roll", "pitch", "p", "q", "r", "roll_m", "pitch_m", "p_m", "q_m", "r_m", "u", "v"):
+        getattr(s, a)[m] = 0
+    s.phase[m] = TAKEOFF
+    s.take_alt[m] = rng.uniform(*TAKE_ALT, k)
+    s.land_at[m] = rng.uniform(*LAND_AT, k)
+
+
+def e2e_sticks(s):
+    """After s.pilot(): advance the phases and override the sticks the way the firmware will."""
+    ph = s.phase
+    ph[(ph == TAKEOFF) & (s.z_est >= s.take_alt)] = FLYING
+    ph[(ph == FLYING) & (s.t >= s.land_at)] = LANDING
+    ph[(ph == LANDING) & (s.z_est < CUT_M)] = LANDED
+    take, down = ph == TAKEOFF, (ph == LANDING) | (ph == LANDED)
+    s.stick = np.where(take, 1.0, np.where(down, LAND_STICK, s.stick))
+    for a in (s.stick_x, s.stick_y):
+        a[take | (ph == LANDED)] = 0
+    s.stick_r[take | down] = 0
+    s.vz_cmd = np.where(take | down, sim.PILOT_VZ * s.stick, s.vz_cmd)
 WOBBLE_W = float(__import__("os").environ.get("PILOT_WOBBLE_W", 1.0))  # wobble cost weight (h4 at 1: 27 deg/s vs PID 18)
 
 
@@ -182,7 +222,11 @@ class PilotEnv(VecEnv):
         self.s.reset(m)
         apply_issues(self.s, m, self.difficulty, self.rng)
         self.s.hits = self.difficulty >= 0.5
+        if E2E:
+            e2e_start(self.s, m, self.rng)
         self.s.pilot()
+        if E2E:
+            e2e_sticks(self.s)
         self.c.reset(m, self.s)
 
     def reset(self):
@@ -199,7 +243,11 @@ class PilotEnv(VecEnv):
         crashed = np.zeros(self.num_envs, bool)
         for _ in range(PERIOD):
             s.pilot()
-            crashed |= s.step4(c.filt(target, 1 / S.LOOP_HZ))
+            duty = c.filt(target, 1 / S.LOOP_HZ)
+            if E2E:
+                e2e_sticks(s)
+                duty = np.where((s.phase == LANDED)[:, None], 0.0, duty)  # the firmware cut the motors
+            crashed |= s.step4(duty)
         da = np.abs(a - c.a_prev).sum(1)
         c.a_prev = a  # before the observation: like on the drone, it sees the output it just sent
         obs = c.obs(s)
@@ -215,9 +263,11 @@ class PilotEnv(VecEnv):
                 + 1.0 * da                                       # smooth motors
                 + 0.05 * (a ** 2).sum(1))
         rew = np.exp(-0.5 * cost) - 50 * crashed
+        if E2E:
+            rew = np.where(s.phase == LANDED, 1.0, rew) - 50 * crashed * (s.phase == LANDED)
         self.ep_ret += rew
         self.ep_len += 1
-        done = crashed | (s.t >= EPISODE_S)
+        done = crashed | (s.t >= (E2E_S if E2E else EPISODE_S))
         infos = [{} for _ in range(self.num_envs)]
         if done.any():
             for i in np.flatnonzero(done):
@@ -292,11 +342,13 @@ class KeepBest(BaseCallback):
         w = [(l.weight.detach().cpu().numpy(), l.bias.detach().cpu().numpy()) for l in layers]
         r = [run("nn", w=w, delay=DELAY, **SCENARIOS[k]) for k in ("+ weak motor / sag / calibration / air", "+ hits")]
         crashes = sum(x["crashes"] for x in r)
-        score = crashes + sum(x["tilt"] + x["height"] / 2 + x["wobble"] / 5 for x in r)  # lower is better
+        missed = sum(128 - x["crashes"] - x.get("landed", 128 - x["crashes"]) for x in r)  # e2e: up but never landed
+        score = crashes + 0.5 * missed + sum(x["tilt"] + x["height"] / 2 + x["wobble"] / 5 for x in r)  # lower is better
         best = self.best is None or score < self.best
         print(f"eval {self.num_timesteps / 1e6:.1f}M: crashes {crashes}/256, tilt {r[0]['tilt']:.2f}/{r[1]['tilt']:.2f} deg, "
               f"height {r[0]['height']:.1f}/{r[1]['height']:.1f} cm, wobble {r[0]['wobble']:.0f}/{r[1]['wobble']:.0f} deg/s, "
-              f"follow {100 * r[1]['follow']:.0f}%, score {score:.1f}{'  <- best, saved' if best else ''}", flush=True)
+              f"follow {100 * r[1]['follow']:.0f}%" + (f", landed {sum(x['landed'] for x in r)}/256 at {r[0]['touch']:.2f} m/s"
+              if E2E else "") + f", score {score:.1f}{'  <- best, saved' if best else ''}", flush=True)
         if best:
             self.best = score
             self.model.save(self.path)
@@ -405,12 +457,16 @@ SCENARIOS = {
 }
 
 
-def run(ctl, n=128, seed=7, randomize=True, d=0.0, hits=False, seconds=EPISODE_S, w=None, delay=(0, 0)):
+def run(ctl, n=128, seed=7, randomize=True, d=0.0, hits=False, seconds=None, w=None, delay=(0, 0), e2e=None):
+    e2e = E2E if e2e is None else e2e
+    seconds = seconds or (E2E_S if e2e else EPISODE_S)
     s = S.Sim3D(n, seed, randomize=randomize, hits=hits)
     s.delay_range = delay
     s.reset(np.ones(n, bool))
     m = np.ones(n, bool)
     apply_issues(s, m, d, np.random.default_rng(seed))
+    if e2e:
+        e2e_start(s, m, np.random.default_rng(seed + 1))
     s.pilot()
     pid = S.FirmwarePID3D(n)
     pid.reset(m, s)
@@ -433,7 +489,18 @@ def run(ctl, n=128, seed=7, randomize=True, d=0.0, hits=False, seconds=EPISODE_S
                 target = c.to_duty(a, s)
                 c.a_prev = a
             duty = c.filt(target, 1 / S.LOOP_HZ)
+        if e2e:
+            e2e_sticks(s)
+            duty = np.where((s.phase == LANDED)[:, None], 0.0, duty)
+            if k == 0:
+                touch = np.full(n, np.nan)
+            arrive = (s.phase == LANDED) & np.isnan(touch) & s.on_ground
+            touch[arrive] = s.vz[arrive]
+            vz_before = s.vz.copy()
         crashed |= s.step4(duty)
+        if e2e:
+            hit = (s.phase == LANDED) & np.isnan(touch) & s.on_ground
+            touch[hit] = vz_before[hit]
         if k % PERIOD == 0 and k > 0.5 * S.LOOP_HZ:
             rr, pp = c.targets(s)
             tilt.append(np.where(crashed, np.nan, np.degrees(np.hypot(rr - s.roll, pp - s.pitch))))
@@ -449,8 +516,14 @@ def run(ctl, n=128, seed=7, randomize=True, d=0.0, hits=False, seconds=EPISODE_S
     ok = np.isfinite(rf) & np.isfinite(an) & (np.abs(rf) > np.radians(2))  # while the stick asks for some tilt
     follow = np.sum(rf[ok] * an[ok]) / np.sum(rf[ok] ** 2)  # how much of the asked tilt it reaches
     wobble = np.nanmedian(np.sqrt(np.nanmean(np.square(np.array(wob)), axis=0)))  # typical drone's roll/pitch rate rms
-    return dict(tilt=rms(tilt), heading=rms(head), height=rms(hgt), follow=follow, wobble=wobble,
-                crashes=int(crashed.sum()))
+    out = dict(tilt=rms(tilt), heading=rms(head), height=rms(hgt), follow=follow, wobble=wobble,
+               crashes=int(crashed.sum()))
+    if e2e:
+        ok = (s.phase == LANDED) & ~crashed
+        out["landed"] = int(ok.sum())
+        out["touch"] = float(np.nanmedian(-touch[ok])) if ok.any() else np.nan  # m/s onto the floor
+        out["takeoff_overshoot"] = 0.0
+    return out
 
 
 def compare():
