@@ -45,7 +45,11 @@ Z_AGO = (0.1, 0.3)     # s: how much the height reading changed since then (a ju
 N_FLOOR = 6  # floor sensor: speed forward / right, distance from the spot to hold forward / right, sees the floor, has a spot
 N_OBS, N_ACT = 22 + THRUST_BINS + 4 * HIST + len(Z_AGO) + N_FLOOR, 4
 # Error memory as the PID's: plain integrals of the speed errors (they hold a steady correction), clipped here
-I_RP_MAX, I_YAW_MAX, I_VZ_MAX = 3.0, 1.0, 1.0
+I_RP_MAX, I_YAW_MAX, I_VZ_MAX = 3.0, 0.25, 1.0
+# Nose error and its memory, scaled to what the PID lives with (0.3 deg, 0.05). Until p12 they were /0.2 and /0.3: too small for
+# the copy to notice, so its nose drifted, the memory sat at its limit 5-9% of the time and pushed the thrust up: it climbed
+# to the ceiling instead of landing.
+NOSE_SCALE, I_YAW_SCALE = 0.05, 0.05
 ANGLE_KP, ALT_KP = 5.0, 0.38   # tilt error -> wanted rotation, height error -> wanted climb speed (flight_control.cpp)
 # Extra command-to-motor delay drawn per drone, in loops. 0 = its output drives the motors in the same loop, as the PID's:
 # the firmware must run it before the motors are written, every loop (until 0.9.6 it ran after them, every 2nd loop).
@@ -64,8 +68,7 @@ TARGET_KL = 0.01          # an update stops once the pilot has changed this much
 # Exploration: size of the random change tried on each output (thrust, roll, pitch, yaw), fresh at every step. Held for
 # 0.2 s instead (p4), tilt never learned to damp its wobble: 135 -> 116 deg/s, against 91 -> 25 with fresh noise (p2a).
 EXPLORE = (0.2, 0.08, 0.08, 0.08)
-LANDED_R = 1.5            # per step on the floor after landing: more than flying like the PID (1), less than flying perfectly (2),
-                          # or flying too low pays because it lands sooner
+LANDED_R = 2.0            # per step on the floor after landing: as much as perfect flight, so staying up never pays
 ANCHOR_W = 0.2            # points per unit of distance from the PID copy, times ANCHOR
 
 # End to end: every episode starts on the floor. Take-off and landing are inputs the network
@@ -145,7 +148,7 @@ PID_ERR = np.array([  # the PID's average error per stage (pid_errors()), nose: 
     [0.2501, 1, 1, 0.1793, 1, 0.3491, 0.4604, 0.07774],
     [0.2145, 0.09858, 0.1086, 0.1545, 1, 0.3491, 0.4436, 0.07882],
     [0.1932, 0.06284, 1, 0.1121, 0.02273, 0.3491, 0.4842, 0.08123],
-    [0.2028, 1, 1, 0.1086, 1, 0.3491, 0.4495, 0.08007]], float)
+    [0.2525, 1, 1, 0.1086, 1, 0.3491, 0.4495, 0.08007]], float)
 WEIGHTS = np.array([  # climb height place slip tilt nose wobble motors
     [0.40, 0.00, 0.00, 0.25, 0.00, 0.10, 0.15, 0.10],   # take-off: rise at the wanted speed, straight up, calmly
     [0.10, 0.30, 0.25, 0.10, 0.00, 0.10, 0.10, 0.05],   # hold: stay at the height and on the spot
@@ -166,8 +169,11 @@ def errors(s, c, dduty):
     want = np.where(c.following | (s.phase != FLYING), vz_cmd, np.clip(dz, -0.4, 0.4))
     roll_ref, pitch_ref = c.targets(s)
     back, push = np.clip(s.hold.true_err, -0.3, 0.3), pushed(s)
+    # Landing: counted against the wanted speed, so that not sinking costs as much just above the floor (0.12 m/s wanted) as
+    # higher up (0.3). Until p12 hovering at 6 cm earned more than landing: 251 -> 200 of 256 landed once it flew well.
+    slow = np.where(s.phase == LANDING, LAND_V[1] / np.maximum(np.abs(vz_cmd), LAND_V[0]), 1.0)
     return np.stack([
-        np.abs(s.vz - want), np.abs(dz), np.hypot(*s.hold.true_err.T),
+        np.abs(s.vz - want) * slow, np.abs(dz), np.hypot(*s.hold.true_err.T),
         np.where(push, 0.0, np.hypot(s.u - back[:, 0], s.v - back[:, 1])),
         np.where(push, np.hypot(roll_ref - s.roll, pitch_ref - s.pitch), 0.0),
         np.where(s.stick_r != 0, np.abs(s.r - S.YAW_TURN_RATE * s.stick_r) / 1.0, np.abs(eh) / 0.1),
@@ -281,10 +287,10 @@ class Pilot:
         return np.concatenate([np.stack([
             roll_ref / 0.2, pitch_ref / 0.2, np.clip(er / 0.2, -3, 3), np.clip(ep / 0.2, -3, 3),
             np.clip(s.p_m / 3, -3, 3), np.clip(s.q_m / 3, -3, 3), np.clip(s.r_m / 3, -3, 3),
-            s.stick_r, np.clip(eh / 0.2, -3, 3),
+            s.stick_r, np.clip(eh / NOSE_SCALE, -5, 5),
             np.clip(e / 0.3, -3, 3), np.clip(s.vz_est_n / 0.5, -3, 3), vz_cmd / sim.PILOT_VZ,
             following.astype(float), self.integ / 0.3, (s.vmeas - 3.8) / 0.3,
-            self.ir, self.ip, self.iy / 0.3, np.clip((s.acc_m - 1) / 0.2, -3, 3)], 1),
+            self.ir, self.ip, self.iy / I_YAW_SCALE, np.clip((s.acc_m - 1) / 0.2, -3, 3)], 1),
             np.clip(self.rate_d / 50, -3, 3), bins, self.a_hist.reshape(self.n, -1),
             np.clip(dz / 0.2, -3, 3), np.clip(s.hold.vel / 0.3, -3, 3), np.clip(s.hold.err / 0.2, -3, 3),
             s.hold.view[:, None], s.hold.set[:, None]], 1).astype(np.float32)
