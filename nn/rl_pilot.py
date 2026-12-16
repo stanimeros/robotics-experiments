@@ -130,7 +130,7 @@ def e2e_sticks(s, cut=CUT_M):
     s.vz_cmd = np.where(down, -np.clip(0.8 * s.below, *LAND_V), s.vz_cmd)
 
 
-N_PRIV = 37
+N_PRIV = 38
 
 
 def truth(s, c):
@@ -140,7 +140,10 @@ def truth(s, c):
         s.z, s.vz / 0.5, (c.z_hold - s.z) / 0.3, s.roll / 0.2, s.pitch / 0.2, s.p / 3, s.q / 3, s.r / 3, s.u, s.v,
         s.air, (s.u_h - 1) * 10, s.ex - 1.8, s.lag / 50, s.lag_v / 50, s.delay / 5, s.bias_p / 3, s.bias_q / 3,
         s.rot_tau * 20, s.t / EPISODE_S, (s.hit_left > 0) * 1.0, s.on_ground * 1.0,
-        s.surf_err / 0.3, *s.hold.true_err.T / 0.3, *s.air_xy.T / 0.2, s.flow_k * 5 - 5, s.hold.set * 1.0], 1),
+        s.surf_err / 0.3, *s.hold.true_err.T / 0.3, *s.air_xy.T / 0.2, s.flow_k * 5 - 5, s.hold.set * 1.0,
+        # how far its take-off height still is (0.5-0.8 m per flight): without it the critic could not see the overshoot
+        # charge coming (during take-off the height error is 0 and the wanted speed sits at 0.4 until 27 cm), p14 +4 cm
+        np.where(ph == TAKEOFF, s.take_alt - s.z, 0.0) / 0.3], 1),
         (s.k_mot - 1) * 5, np.eye(4)[ph]], 1), -5, 5).astype(np.float32)
 
 
