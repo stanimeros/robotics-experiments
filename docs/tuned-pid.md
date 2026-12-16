@@ -17,6 +17,7 @@ the drone on 2026-12-16: 0.9.5 (the maker's behaviour, only bug fixes) flew clea
 ## What we changed over the original: bug fixes
 
 - Height sensor histogram merging off (delay ~0.4 s -> ~0.16 s).
+- The same for the front sensor (~0.4-0.5 s late): the obstacle stop came too late (from 0.9.7).
 - Real loop time in the attitude filter (turns read 16% short).
 - Landing thrust limited to +-15% of hover (it cut the motors in mid-air).
 - Known and not fixed: the height filter takes acceleration in g as if it were m/s^2.

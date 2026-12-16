@@ -24,7 +24,7 @@ Based on [m5stack/M5StampFly](https://github.com/m5stack/M5StampFly) (MIT, origi
 | **Kill** (hold) | Motors off immediately |
 | **Drag pad** / **▲ ▼** while flying | Tilts up to 11.5° toward the drag; ▲ ▼ climb or sink at up to 0.4 m/s and hold where released (max 1.2 m). Flying onto a bed or table, the height is kept (steps over 25 cm). Release = level and hover (it will drift: no position hold). The first stick input turns the hop timer off |
 | No heartbeat from the app for 0.5 s (app closed, phone locked, out of range) | Auto landing |
-| Something within 0.40 m in front (front ToF, about 10 Hz in flight) | Forward drag ignored; within 0.25 m it tilts back gently. Front only: sides and back are unprotected, thin things (cables, chair legs) may be missed |
+| Something within 0.25 m in front (front ToF, about 10 Hz in flight) | From 0.80 m in, forward counts less and less; at 0.25 m it is ignored and it also tilts back, harder the closer it gets (pulling back yourself is never reduced). Front only: sides and back are unprotected, thin things (cables, chair legs) may be missed |
 | Tilt over 60° | Motors off |
 | Above 1.5 m | Sinks gently back |
 | Battery low, height sensor silent, or barometer over 2.5 m | Auto landing |

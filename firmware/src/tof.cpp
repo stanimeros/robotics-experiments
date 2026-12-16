@@ -104,6 +104,10 @@ void tof_init(void) {
     USBSerial.printf("#1 Range setting  Status:%d\n\r", VL53LX_SetDistanceMode(ToF_front, VL53LX_DISTANCEMODE_LONG));
     USBSerial.printf("#2 SetMeasurementTimingBuget Status:%d\n\r",
                      VL53LX_SetMeasurementTimingBudgetMicroSeconds(ToF_front, 33000));
+    // As the bottom one: it showed a wall 0.4-0.5 s late, so the obstacle stop came too late (v8 flight 1)
+    VL53LX_SetTuningParameter(ToF_front, VL53LX_TUNINGPARM_HIST_MERGE, 0);
+    VL53LX_GetTuningParameter(ToF_front, VL53LX_TUNINGPARM_HIST_MERGE, &merge);
+    link_log(merge == 0 ? 'I' : 'E', "front sensor: merging of old readings %s", merge == 0 ? "off" : "STILL ON");
     USBSerial.printf("#2 RdByte Status:%d\n\r", VL53LX_RdByte(ToF_front, 0x010F, &byteData));
     USBSerial.printf("#2 VL53LX Model_ID: %02X\n\r", byteData);
     USBSerial.printf("#2 RdByte Status:%d\n\r", VL53LX_RdByte(ToF_front, 0x0110, &byteData));

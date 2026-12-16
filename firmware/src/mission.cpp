@@ -5,7 +5,7 @@
 // Hop always calibrates first, on the ground: re-runs the gyro calibration, then measures how far
 // "level" is off and subtracts it from roll/pitch. So hop only from flat ground.
 // Obstacle stop: forward stick is ignored when the front ToF sees something within FRONT_STOP_MM,
-// and the drone tilts back gently within FRONT_BACKOFF_MM. Front only: no sensors on the sides or back.
+// and the drone tilts back, harder the closer it gets. Front only: no sensors on the sides or back.
 // Failsafes, checked every loop (400 Hz):
 //   kill command or tilt > TILT_KILL_DEG     -> motors off immediately
 //   land command, link lost, hop finished,
@@ -35,10 +35,11 @@
 #define BARO_CEILING_M     2.5f  // barometer says this far above the takeoff point -> land (see baro_climb_m)
 #define TOUCHDOWN_M        0.12f  // pilot going down and this close to whatever is below -> land on it
 #define TOUCHDOWN_LOOPS    100    // for 0.25 s
-#define FRONT_STOP_MM      400
-#define FRONT_BACKOFF_MM   250
-#define FRONT_CLEAR_MM     500   // hysteresis: "clear" only beyond this
-#define BACKOFF_STICK      0.08f  // Stick units, flight code tilts 36 deg per unit: about 3 deg back
+#define FRONT_STOP_MM      250   // kept free ahead, as CLEARANCE_MIN_M below
+#define FRONT_SLOW_MM      800   // from here in, the forward stick counts less and less: nothing left at FRONT_STOP_MM
+#define FORWARD_STICK      0.32f // Stick units at full forward (rc.cpp, STICK_TILT_SCALE)
+#define FRONT_CLEAR_MM     350   // hysteresis: "clear" only beyond this
+#define BACKOFF_STICK      0.16f  // Stick units at 0.1 m, less further out (0 at FRONT_STOP_MM): 36 deg per unit, about 6 deg back
 
 #define TRIM_SETTLE_LOOPS  200  // 0.5 s for the attitude estimate to settle after the gyro calibration
 #define TRIM_SAMPLE_LOOPS  400  // then average 1 s
@@ -299,9 +300,15 @@ void mission_update(void) {
     static bool blocked = false;
     int16_t front       = Front_mm;
     bool near = (Mode == FLIGHT_MODE || Mode == AUTO_LANDING_MODE) && front < (blocked ? FRONT_CLEAR_MM : FRONT_STOP_MM);
+    if (Mode == FLIGHT_MODE || Mode == AUTO_LANDING_MODE) {
+        const float most = FORWARD_STICK * constrain((front - FRONT_STOP_MM) / (float)(FRONT_SLOW_MM - FRONT_STOP_MM), 0.0f, 1.0f);
+        if (STICK_PITCH_SIGN * Stick[ELEVATOR] > most) Stick[ELEVATOR] = STICK_PITCH_SIGN * most;
+    }
     if (near) {
-        if (STICK_PITCH_SIGN * Stick[ELEVATOR] > 0) Stick[ELEVATOR] = 0;  // no forward
-        if (front < FRONT_BACKOFF_MM) Stick[ELEVATOR] = -STICK_PITCH_SIGN * BACKOFF_STICK;
+        // Back off, harder the closer it is, but never less than the pilot pulls back: until 0.9.6 a full pull-back was
+        // replaced by a fixed 3 deg, so the drone stayed against the wall (v8 flight 1)
+        const float push = BACKOFF_STICK * constrain((FRONT_STOP_MM - front) / (FRONT_STOP_MM - 100.0f), 0.0f, 1.0f);
+        if (-STICK_PITCH_SIGN * Stick[ELEVATOR] < push) Stick[ELEVATOR] = -STICK_PITCH_SIGN * push;
     }
     if (near != blocked) {
         blocked = near;
