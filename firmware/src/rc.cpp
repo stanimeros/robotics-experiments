@@ -52,7 +52,7 @@
 #define STICK_TILT_SCALE 0.32f
 #define STICK_EXPO       0.5f
 // Auto altitude: the target moves 0.4 m/s * Stick, so 0.75 = 0.3 m/s on the up/down buttons
-// (keep it above the stock 0.2 dead band). How far the target may run ahead: ALT_REF_LEAD.
+// (keep it above the stock 0.2 dead band).
 #define STICK_CLIMB_SCALE 0.75f
 // STICK_ROLL_SIGN / STICK_PITCH_SIGN live in rc.hpp
 #define LOG_LINE_LEN    120

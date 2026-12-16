@@ -34,9 +34,10 @@
 #define HEAP_RESERVE   (80 * 1024)  // left for WiFi and BLE
 #define SECTOR         4096
 #define BB_MAGIC       0x42424653u  // "SFBB"
-#define BB_VERSION     6  // 2: + below_cm, sr (34 bytes). 3: + accel, barometer, raw ToF mm (48). 4: + height NN (52).
+#define BB_VERSION     7  // 2: + below_cm, sr (34 bytes). 3: + accel, barometer, raw ToF mm (48). 4: + height NN (52).
                           // 5: pilot network (4 outputs) + slowest loop (56)
                           // 6: the second height estimate, the flying climb speed, mean upward push (64)
+                          // 7: as 6, a fresh start from fw 0.9.5 on
 
 // Keep in sync with tools/pull_blackbox.py
 struct __attribute__((packed)) Sample {

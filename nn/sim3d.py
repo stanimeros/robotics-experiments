@@ -40,6 +40,11 @@ TILT_CRASH = np.radians(60)     # mission.cpp kills the motors past this
 # +-10 deg within 0.7 s, which this sim reproduces with 12-18 ms extra (its output is applied a loop late, plus ESC,
 # IMU and attitude filter delays the PID never showed). Training draws each drone's delay and motor lag at random.
 MAX_DELAY_LOOPS = 12
+# The real loop stops while it reads the height sensor: 8 ms every 50 ms, 12.6 ms every third time (front sensor too;
+# black box loop_max_us, v6 flight 6). Meanwhile the motors hold and nothing new is measured, for the PID as well. With
+# these pauses h4 wobbles 53 / 220 deg/s at 1 / 2 loops of extra delay (real: 153-188); without them it took 3-4 loops.
+PAUSE_EVERY, PAUSE_LOOPS = 17, (2, 2, 3)
+HELD = ("p_m", "q_m", "r_m", "roll_m", "pitch_m", "yaw_m", "vmeas", "z_est", "vz_est_n", "acc_m")
 # Floor (end-to-end training: take off and land; off unless self.floor is set). The drone rests on its legs with the
 # bottom ToF reading Z_REST (black box at rest: 12-25 mm). Ground effect as gym-pybullet-drones / Cheeseman-Bennett:
 # thrust / (1 - (R / 4z)^2), small for StampFly's ~4 cm props. Touching down faster than HARD_LANDING or tilted more
@@ -94,6 +99,8 @@ class Sim3D(sim.Sim):
             self.hbuf = np.zeros((int(MAX_LAG_S * LOOP_HZ) + 2, n, 2))  # ring of (height, climb speed) estimates
             self.hpos, self.hfresh = 0, np.ones(n, bool)
             self.acc, self.acc_bias = np.ones(n), np.zeros(n)
+            self.acc_m = np.ones(n)  # the accelerometer as the loop last read it
+            self.tick, self.duty_held = np.zeros(n, int), np.zeros((n, 4))
             # surface height below, time to the next edge, error of the height reading: wanted, now, slow copy
             self.surf, self.surf_t, self.surf_fix = np.zeros(n), np.zeros(n), np.zeros(n)
             self.surf_goal, self.surf_rest, self.surf_err, self.surf_slow = (np.zeros(n) for _ in range(4))
@@ -130,12 +137,14 @@ class Sim3D(sim.Sim):
             a[m] = 0
         self.surf_edge[m] = False
         self.surf_t[m] = self.rng.exponential(SURF_EVERY, k)
-        self.acc[m] = 1.0
+        self.acc[m] = self.acc_m[m] = 1.0
+        self.tick[m] = self.rng.integers(0, PAUSE_EVERY * len(PAUSE_LOOPS), k)
         self.acc_bias[m] = self._u(-0.05, 0.05, m, 0.0)
         d0 = hover_duty(self.v_oc[m])
         self.dbuf[m] = d0[:, None, None]
         self.u4[m] = (d0 * self.v_oc[m])[:, None]
         self.duty_prev[m] = d0[:, None]
+        self.duty_held[m] = d0[:, None]
         self.rot_noise[m] = 0
         self.xy_left[m] = self.rng.uniform(0.5, 2.0, k)
         # measured values before the first step
@@ -165,6 +174,11 @@ class Sim3D(sim.Sim):
     def step4(self, duty4):
         """One control loop with the four commanded motor duties (n x 4, order FR, FL, RR, RL)."""
         h = 1 / self.loop_hz / SUB
+        self.tick = (self.tick + 1) % (PAUSE_EVERY * len(PAUSE_LOOPS))
+        paused = getattr(self, "pauses", True) & (self.tick % PAUSE_EVERY < np.array(PAUSE_LOOPS)[self.tick // PAUSE_EVERY])
+        duty4 = np.where(paused[:, None], self.duty_held, duty4)
+        self.duty_held = duty4.copy()
+        before = {a: getattr(self, a).copy() for a in HELD} if paused.any() else {}
         if self.hfresh.any():  # new episode: the past is the start (after e2e_start moved it to the floor)
             g = self.hfresh
             self.hbuf[:, g, 0], self.hbuf[:, g, 1] = self.z_est[g], self.vz_est[g]
@@ -240,6 +254,9 @@ class Sim3D(sim.Sim):
         self.vz_est_n = self.hbuf[(self.hpos - self.lag_v) % len(self.hbuf), i, 1]
         if getattr(self, "surfaces", False):
             self._surfaces(1 / self.loop_hz)
+        self.acc_m = self.acc.copy()
+        for a, x in before.items():
+            getattr(self, a)[paused] = x[paused]
         crashed |= np.arccos(np.clip(np.cos(self.roll) * np.cos(self.pitch), -1, 1)) > TILT_CRASH
         return crashed
 

@@ -626,20 +626,6 @@ void control_init(void) {
 }
 ///////////////////////////////////////////////////////////////////
 
-// The same duty change moves the drone more on a full battery than on an empty one (about in proportion
-// to the voltage, since hover duty x voltage stays roughly constant). Scale the control corrections by
-// BATTERY_VOLTAGE / measured voltage so the PID gains act the same at 4.2 V and at 3.4 V.
-// Hover thrust itself is already compensated by get_trim_duty(Voltage).
-static float voltage_scale(void) {
-    static float v = 0.0f;
-    float now = Voltage;
-    if (v < 1.0f)
-        v = now;
-    else
-        v += (now - v) * 0.01f;  // about 0.25 s at 400 Hz: follows the sag under load, not the noise
-    return constrain(BATTERY_VOLTAGE / v, 0.85f, 1.2f);
-}
-
 float get_trim_duty(float voltage) {
     return -0.2448f * voltage + 1.5892f;
 }
@@ -712,9 +698,7 @@ void get_command(void) {
 
         // Get Altitude ref
         if ((-0.2 < thlo) && (thlo < 0.2)) thlo = 0.0f;  // 不感帯
-        // Do not let the target run ahead of the drone (it never snaps back, so a hop climb is untouched)
-        if ((thlo > 0 && Alt_ref < Altitude2 + ALT_REF_LEAD) || (thlo < 0 && Alt_ref > Altitude2 - ALT_REF_LEAD))
-            Alt_ref = Alt_ref + thlo * 0.001;
+        Alt_ref = Alt_ref + thlo * 0.001;
         if (Alt_ref > ALT_REF_MAX) Alt_ref = ALT_REF_MAX;
         if (Alt_ref < ALT_REF_MIN) Alt_ref = ALT_REF_MIN;
         if ((Range0flag > OladRange0flag) || (Range0flag == RNAGE0FLAG_MAX)) {
@@ -936,20 +920,18 @@ void rate_control(void) {
         Pitch_rate_command = q_pid.update(q_err, Interval_time);
         Yaw_rate_command   = r_pid.update(r_err, Interval_time);
 
-        const float vk = voltage_scale();
-
         // Altutude Control
         if (Alt_flag == 1 && Flip_flag == 0) {
             z_dot_err      = Z_dot_ref - Alt_velocity;
             Thrust_command = Thrust_filtered.update(
-                (Thrust0 + vk * z_dot_pid.update(z_dot_err, Interval_time)) * BATTERY_VOLTAGE, Interval_time);
+                (Thrust0 + z_dot_pid.update(z_dot_err, Interval_time)) * BATTERY_VOLTAGE, Interval_time);
             if (Thrust_command / BATTERY_VOLTAGE > Thrust0 * 1.15f) Thrust_command = BATTERY_VOLTAGE * Thrust0 * 1.15f;
             if (Thrust_command / BATTERY_VOLTAGE < Thrust0 * 0.85f) Thrust_command = BATTERY_VOLTAGE * Thrust0 * 0.85f;
 
         } else if (Mode == AUTO_LANDING_MODE) {
             z_dot_err      = -0.15 - Alt_velocity;
             Thrust_command = Thrust_filtered.update(
-                (Thrust0 + vk * z_dot_pid.update(z_dot_err, Interval_time)) * BATTERY_VOLTAGE, Interval_time);
+                (Thrust0 + z_dot_pid.update(z_dot_err, Interval_time)) * BATTERY_VOLTAGE, Interval_time);
             // Same clamp as in flight: a jump in the height reading made a huge velocity
             // spike and cut all four motors mid-air (black box flights 10 and 11, 2026-12-15)
             if (Thrust_command / BATTERY_VOLTAGE > Thrust0 * 1.15f) Thrust_command = BATTERY_VOLTAGE * Thrust0 * 1.15f;
@@ -963,10 +945,10 @@ void rate_control(void) {
         if (nn_drive) {
             nn_pilot_duty(d);
         } else {
-            d[0] = (Thrust_command + vk * (-Roll_rate_command + Pitch_rate_command + Yaw_rate_command) * 0.25f) / BATTERY_VOLTAGE;
-            d[1] = (Thrust_command + vk * (Roll_rate_command + Pitch_rate_command - Yaw_rate_command) * 0.25f) / BATTERY_VOLTAGE;
-            d[2] = (Thrust_command + vk * (-Roll_rate_command - Pitch_rate_command - Yaw_rate_command) * 0.25f) / BATTERY_VOLTAGE;
-            d[3] = (Thrust_command + vk * (Roll_rate_command - Pitch_rate_command + Yaw_rate_command) * 0.25f) / BATTERY_VOLTAGE;
+            d[0] = (Thrust_command + (-Roll_rate_command + Pitch_rate_command + Yaw_rate_command) * 0.25f) / BATTERY_VOLTAGE;
+            d[1] = (Thrust_command + (Roll_rate_command + Pitch_rate_command - Yaw_rate_command) * 0.25f) / BATTERY_VOLTAGE;
+            d[2] = (Thrust_command + (-Roll_rate_command - Pitch_rate_command - Yaw_rate_command) * 0.25f) / BATTERY_VOLTAGE;
+            d[3] = (Thrust_command + (Roll_rate_command - Pitch_rate_command + Yaw_rate_command) * 0.25f) / BATTERY_VOLTAGE;
         }
         FrontRight_motor_duty = Duty_fr.update(d[0], Interval_time);
         FrontLeft_motor_duty  = Duty_fl.update(d[1], Interval_time);

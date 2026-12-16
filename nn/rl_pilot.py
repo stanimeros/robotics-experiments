@@ -50,8 +50,9 @@ I_RP_MAX, I_YAW_MAX, I_VZ_MAX = 3.0, 1.0, 1.0
 ANGLE_KP, ALT_KP = 5.0, 0.38   # tilt error -> wanted rotation, height error -> wanted climb speed (flight_control.cpp)
 # Extra command-to-motor delay drawn per drone, in loops (sim3d.MAX_DELAY_LOOPS): 1 = the firmware applies the
 # network's output one loop late. Real wobble under h4 (flights 8-9: 153-188 deg/s) matches this sim at 9-12 ms;
-# the real PID (14 deg/s) matches it at 0. Up to 5 loops (15 ms) covers it with margin.
-DELAY = (1, 5)
+# the real PID (14 deg/s) matches it at 0. With the loop's pauses in the sim (sim3d.PAUSE_LOOPS) 1-2 loops explain h4;
+# the 1-5 used until p5 made a drone worse than the real one, on which the PID itself falls.
+DELAY = (1, 2)
 HEIGHT_LAG = (0.08, 0.25)  # s, late height reading per drone (sim3d.MAX_LAG_S). Firmware 0.9.4, hand test without props:
                             # 0.16 (0.10-0.22). Before it the sensor driver averaged old readings: 0.38
 JERK_W = 2.0              # cost of thrust away from its own last 0.1 s: no sudden thrust. (p2 charged all thrust away from
@@ -65,9 +66,9 @@ REW_SCALE = 1 - GAMMA     # rewards reach PPO so that a whole future is worth ~1
                           # the returns after 4M steps while already steering the pilot (p2a, p2b, p3: all got worse)
 CRITIC_STEPS = 1_000_000  # critic alone, pilot frozen
 TARGET_KL = 0.01          # an update stops once the pilot has changed this much: small steps
-# Exploration: pushes held for EXPLORE_HOLD steps (0.2 s), size per output (thrust, roll, pitch, yaw). Fresh noise every
-# 6 ms averages out before the height moves, so PPO could not tell which thrust was better.
-EXPLORE, EXPLORE_HOLD = (0.15, 0.02, 0.02, 0.02), 33
+# Exploration: size of the random change tried on each output (thrust, roll, pitch, yaw), fresh at every step. Held for
+# 0.2 s instead (p4), tilt never learned to damp its wobble: 135 -> 116 deg/s, against 91 -> 25 with fresh noise (p2a).
+EXPLORE = tuple(map(float, __import__("os").environ.get("PILOT_EXPLORE", "0.2,0.08,0.08,0.08").split(",")))
 TOUCH_W = 100.0           # cost per m/s of touching down (0.5 m/s = 0.3 s of perfect flight)
 WASTE_W = 2.0             # power lost to motors working against each other
 
@@ -225,7 +226,7 @@ class Pilot:
             s.stick_r, np.clip(eh / 0.5, -3, 3),
             np.clip(e / 0.3, -3, 3), np.clip(s.vz_est_n / 0.5, -3, 3), vz_cmd / sim.PILOT_VZ,
             following.astype(float), self.integ / 0.3, (s.vmeas - 3.8) / 0.3,
-            self.ir, self.ip, self.iy / 0.3, np.clip((s.acc - 1) / 0.2, -3, 3)], 1),
+            self.ir, self.ip, self.iy / 0.3, np.clip((s.acc_m - 1) / 0.2, -3, 3)], 1),
             np.clip(self.rate_d / 50, -3, 3), bins, self.a_hist.reshape(self.n, -1),
             np.clip(dz / 0.2, -3, 3)], 1).astype(np.float32)
 
@@ -347,11 +348,14 @@ class PilotEnv(VecEnv):
         if self.anchor is not None:
             cost = cost + self.anchor_w * ((a - np.clip(nn_forward(self.anchor, self._obs), -1, 1)) ** 2).sum(1)
         # Height apart and in a straight line, so being further off always costs more: 1 = on target, -1 = 30 cm off or
-        # clearly the wrong speed. Real height, not the late reading; back to the target at up to 0.4 m/s, no rush.
+        # clearly the wrong speed, and on down from there. Real height, not the late reading; back to the target at up to 0.4 m/s, no rush.
         dz = np.where(c.following, 0.0, c.z_hold - s.z)
         v_want = np.where(c.following, vz_cmd, np.clip(dz, -0.4, 0.4))
         # After the button is released (braking) speed counts double: its sum is the distance the drone carries on.
-        height = np.maximum(1 - np.abs(dz) / 0.15 - np.where(c.braking, 1.0, 0.5) * np.abs(s.vz - v_want) / 0.3, -1)
+        height = 1 - np.abs(dz) / 0.15 - np.where(c.braking, 1.0, 0.5) * np.abs(s.vz - v_want) / 0.3
+        # Below -1 it grows slower but never stops: cut off at -1, 2 m off cost no more than 30 cm, and p5b sometimes
+        # kept climbing to the ceiling with the target at 0.3 m.
+        height = np.maximum(np.where(height < -1, -1 + 0.3 * (height + 1), height), -5)
         rew = 0.5 * np.exp(-0.5 * cost) + 0.5 * height - CRASH * crashed
         if E2E:
             rew = np.where(s.phase == LANDED, 1.0, rew) - CRASH * crashed * (s.phase == LANDED) - TOUCH_W * touch
@@ -540,19 +544,13 @@ def new_model(env, hidden=64):
     from stable_baselines3 import PPO
 
     return PPO(PilotPolicy, env, n_steps=512, batch_size=8192, n_epochs=5, learning_rate=2e-4, gamma=GAMMA,
-               gae_lambda=GAE, clip_range=0.2, target_kl=TARGET_KL, use_sde=True, sde_sample_freq=EXPLORE_HOLD, verbose=1,
-               policy_kwargs=dict(net_arch=dict(pi=[hidden, hidden], vf=[256, 256]), log_std_init=-4.0))
+               gae_lambda=GAE, clip_range=0.2, target_kl=TARGET_KL, verbose=1,
+               policy_kwargs=dict(net_arch=dict(pi=[hidden, hidden], vf=[256, 256])))
 
 
-def set_exploration(model, env):
-    """Noise of EXPLORE size on each output: gSDE adds it through the last hidden layer, so it depends on that layer's
-    typical size."""
-    env.reset()
-    p = model.policy
-    X = pid_examples(env, seconds=E2E_S)[0]
+def set_exploration(model):
     with torch.no_grad():
-        size = p.mlp_extractor.policy_net(X).pow(2).sum(1).mean().sqrt()
-        p.log_std[:] = torch.log(torch.tensor(EXPLORE) / size)
+        model.policy.log_std[:] = torch.log(torch.tensor(EXPLORE))
 
 
 def bc():
@@ -605,7 +603,7 @@ def train(steps, resume=None, pid_copy=None):
             warm_start(model, env)
         model.save(OUT / (POLICY.stem + "_pidcopy.zip"))
         env.anchor = mlp_weights(OUT / (POLICY.stem + "_pidcopy.zip"))
-        set_exploration(model, env)
+        set_exploration(model)
         env.s.lag_range = HEIGHT_LAG
         for k in ("randomised drones", "+ hits"):  # the bar to beat
             r = run("pid", lag=HEIGHT_LAG, **SCENARIOS[k])
@@ -651,7 +649,7 @@ SCENARIOS = {
 }
 
 
-def run(ctl, n=128, seed=7, randomize=True, d=0.0, hits=False, seconds=None, w=None, delay=(0, 0), e2e=None, lag=(0, 0)):
+def run(ctl, n=128, seed=7, randomize=True, d=0.0, hits=False, seconds=None, w=None, delay=(0, 0), e2e=None, lag=(0, 0), land_at=None):
     e2e = E2E if e2e is None else e2e
     seconds = seconds or (E2E_S if e2e else EPISODE_S)
     s = S.Sim3D(n, seed, randomize=randomize, hits=hits)
@@ -662,6 +660,8 @@ def run(ctl, n=128, seed=7, randomize=True, d=0.0, hits=False, seconds=None, w=N
     apply_issues(s, m, d, np.random.default_rng(seed))
     if e2e:
         e2e_start(s, m, np.random.default_rng(seed + 1))
+        if land_at:
+            s.land_at[:] = land_at
     s.pilot()
     pid = S.FirmwarePID3D(n)
     pid.reset(m, s)
@@ -791,7 +791,11 @@ def accept(path, seeds=(101, 102, 103), n=128):
             better.append(label)
             mark = "better"
         print(f"{label + ', ' + unit:30s}{p[k]:8.2f}{q[k]:9.2f}  {mark}")
-    ok = q["crashes"] <= p["crashes"] and q["down"] >= p["down"] and not worse and len(better) >= 3
+    # it trains on 16 s flights: 2 minutes must not bring out anything new (E2E only)
+    far = run("nn", n=64, seed=201, w=w, delay=DELAY, lag=HEIGHT_LAG, seconds=130, land_at=120, **SCENARIOS["randomised drones"]) if E2E else None
+    if far:
+        print(f"{'2-minute flights, of 64':30s}{'':8s}{far['landed']:9d}  landed, {far['crashes']} crashed, height error {far['height']:.1f} cm")
+    ok = (not far or far["landed"] == 64) and q["crashes"] <= p["crashes"] and q["down"] >= p["down"] and not worse and len(better) >= 3
     print("PASS" if ok else "FAIL: do not put it on the drone")
     return ok
 
