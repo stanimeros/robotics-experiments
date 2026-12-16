@@ -107,7 +107,7 @@ struct Core {
             z_hold = s.take_alt;
         if (low && vz_cmd < 0.15f) vz_cmd = 0.15f;
 
-        // error memory, as the PID's integrals; from the first step (in training the motors start at hover)
+        // error memory, as the PID's integrals; from the first step (motors from standstill, in training too)
         const float er = s.roll_ref - s.roll, ep = s.pitch_ref - s.pitch, e = z_hold - s.z;
         const float r_ref  = turn != 0 ? (float)M_PI / 2 * turn : clip(2 * eh, -(float)M_PI / 3, (float)M_PI / 3);
         const float vz_ref = following ? vz_cmd : 0.38f * e;

@@ -56,9 +56,12 @@ HARD_LANDING, TIP_TILT = 2.0, np.radians(30)  # the real landing cuts the motors
 BLIND = (0.03, 0.07)
 # Late height: on the real drone the height reading follows the accelerometer by ~0.3-0.4 s (v5 flights 14-15, where h5
 # swung 0.6 -> 1.17 m at full/zero thrust; this sim does the same with 0.2 s). lag_range = (lo, hi) seconds, drawn per
-# drone, set by whoever runs the sim (default none). The climb speed is late by 40-100% of it (the Kalman filter also
-# uses the accelerometer).
+# drone, set by whoever runs the sim (default none). The climb speed comes later than the height, by VZ_LATE more: v10
+# flights 4-5 (p13 after the up/down button) had it ~0.06 s later than this sim's height speed, i.e. 0.15-0.25 s late in
+# all (the firmware's Kalman filter builds it from the late ToF). With 0.04 s, as until p13, the sim's p13 went 11 cm past
+# the release and settled; with 0.15-0.20 s it goes 15-17 cm past and swings 16-28 cm, as the real one (21, 25-33).
 MAX_LAG_S = 0.5
+VZ_LATE = (0.08, 0.15)  # s, on top of the height's lag, whenever lag_range is set
 # Steps and furniture (self.surfaces = True): the bottom ToF measures to whatever is below, so over a step the height
 # reading jumps although the drone has not moved, until the firmware notices and takes it out (SURF_NOTICE seconds later,
 # up to SURF_LEFT of it wrong). Firmware 0.9.4 only notices changes over 0.25 m, in up to 0.5 s: it must get
@@ -189,7 +192,7 @@ class Sim3D(sim.Sim):
         lo, hi = getattr(self, "lag_range", (0.0, 0.0))
         lag = self.rng.uniform(lo, hi, k) * LOOP_HZ if hi > 0 else np.zeros(k)
         self.lag[m] = np.round(lag)
-        self.lag_v[m] = np.round(lag * (self.rng.uniform(0.4, 1.0, k) if hi > 0 else 1))
+        self.lag_v[m] = np.round(lag + (self.rng.uniform(*VZ_LATE, k) * LOOP_HZ if hi > 0 else 0))
         self.hfresh[m] = True
         for a in (self.surf, self.surf_fix, self.surf_goal, self.surf_rest, self.surf_err, self.surf_slow):
             a[m] = 0
