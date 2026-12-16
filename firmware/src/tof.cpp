@@ -25,6 +25,7 @@
 
 #include <Arduino.h>
 #include "tof.hpp"
+#include "rc.hpp"
 
 VL53LX_Dev_t tof_front;
 VL53LX_Dev_t tof_bottom;
@@ -84,6 +85,12 @@ void tof_init(void) {
     USBSerial.printf("#1 Range setting  Status:%d\n\r", VL53LX_SetDistanceMode(ToF_bottom, VL53LX_DISTANCEMODE_MEDIUM));
     USBSerial.printf("#1 SetMeasurementTimingBuget Status:%d\n\r",
                      VL53LX_SetMeasurementTimingBudgetMicroSeconds(ToF_bottom, 33000));
+    // Stock adds up the last 6 measurements of each of its 2 kinds (0.6 s of them) for range, which made the height
+    // ~0.4 s late (hand test without props, 2026-12-16). Each reading on its own: noisier, but on time.
+    int32_t merge = -1;
+    VL53LX_SetTuningParameter(ToF_bottom, VL53LX_TUNINGPARM_HIST_MERGE, 0);
+    VL53LX_GetTuningParameter(ToF_bottom, VL53LX_TUNINGPARM_HIST_MERGE, &merge);
+    link_log(merge == 0 ? 'I' : 'E', "height sensor: merging of old readings %s", merge == 0 ? "off" : "STILL ON");
     USBSerial.printf("#1 RdByte Status:%d\n\r", VL53LX_RdByte(ToF_bottom, 0x010F, &byteData));
     USBSerial.printf("#1 VL53LX Model_ID: %02X\n\r", byteData);
     USBSerial.printf("#1 RdByte Status:%d\n\r", VL53LX_RdByte(ToF_bottom, 0x0110, &byteData));

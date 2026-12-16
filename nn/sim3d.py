@@ -55,6 +55,11 @@ BLIND = (0.03, 0.07)
 # drone, set by whoever runs the sim (default none). The climb speed is late by 40-100% of it (the Kalman filter also
 # uses the accelerometer).
 MAX_LAG_S = 0.5
+# Steps and furniture (self.surfaces = True): the bottom ToF measures to whatever is below, so over a step the height
+# reading jumps although the drone has not moved, until the firmware notices and takes it out (SURF_NOTICE seconds later,
+# up to SURF_LEFT of it wrong). Firmware 0.9.4 only notices changes over 0.25 m, in up to 0.5 s: it must get
+# a quicker check that also catches a stair (~0.17 m) before a network trained on this flies over one.
+SURF_H, SURF_NOTICE, SURF_LEFT, SURF_EVERY = (0.08, 0.6), (0.05, 0.35), 0.1, 4.0
 ACC_NOISE = 0.3  # g per physics step, ~0.05 g after the 30 ms filter (propeller vibration)
 
 
@@ -89,6 +94,10 @@ class Sim3D(sim.Sim):
             self.hbuf = np.zeros((int(MAX_LAG_S * LOOP_HZ) + 2, n, 2))  # ring of (height, climb speed) estimates
             self.hpos, self.hfresh = 0, np.ones(n, bool)
             self.acc, self.acc_bias = np.ones(n), np.zeros(n)
+            # surface height below, time to the next edge, error of the height reading: wanted, now, slow copy
+            self.surf, self.surf_t, self.surf_fix = np.zeros(n), np.zeros(n), np.zeros(n)
+            self.surf_goal, self.surf_rest, self.surf_err, self.surf_slow = (np.zeros(n) for _ in range(4))
+            self.surf_edge = np.zeros(n, bool)
         super().reset(m)
         k = m.sum()
         for a in ("roll pitch yaw p q r p_m q_m r_m roll_m pitch_m yaw_m stick_x stick_y stick_r u v off_r off_p".split()):
@@ -117,6 +126,10 @@ class Sim3D(sim.Sim):
         self.lag[m] = np.round(lag)
         self.lag_v[m] = np.round(lag * (self.rng.uniform(0.4, 1.0, k) if hi > 0 else 1))
         self.hfresh[m] = True
+        for a in (self.surf, self.surf_fix, self.surf_goal, self.surf_rest, self.surf_err, self.surf_slow):
+            a[m] = 0
+        self.surf_edge[m] = False
+        self.surf_t[m] = self.rng.exponential(SURF_EVERY, k)
         self.acc[m] = 1.0
         self.acc_bias[m] = self._u(-0.05, 0.05, m, 0.0)
         d0 = hover_duty(self.v_oc[m])
@@ -225,8 +238,33 @@ class Sim3D(sim.Sim):
         i = np.arange(self.n)
         self.z_est = self.hbuf[(self.hpos - self.lag) % len(self.hbuf), i, 0]
         self.vz_est_n = self.hbuf[(self.hpos - self.lag_v) % len(self.hbuf), i, 1]
+        if getattr(self, "surfaces", False):
+            self._surfaces(1 / self.loop_hz)
         crashed |= np.arccos(np.clip(np.cos(self.roll) * np.cos(self.pitch), -1, 1)) > TILT_CRASH
         return crashed
+
+    def _surfaces(self, dt):
+        """Fly over edges: onto something, then off it again. Only in free flight (phase 1 of the end-to-end episodes)."""
+        free = getattr(self, "phase", np.ones(self.n, int)) == 1
+        self.surf_t -= dt
+        self.surf_fix -= dt
+        on = free & (self.surf_t <= 0) & (self.surf == 0) & (self.z > 0.4)
+        off = (self.surf > 0) & ((self.surf_t <= 0) | ~free)
+        edge = self.surf_edge = on | off
+        if edge.any():
+            k = self.n
+            h = np.where(on, np.minimum(self.rng.uniform(*SURF_H, k), self.z - 0.25), self.surf)
+            self.surf_goal = np.where(edge, self.surf_rest + np.where(on, -h, h), self.surf_goal)  # the reading jumps
+            left = self.rng.uniform(-SURF_LEFT, SURF_LEFT, k) * h
+            self.surf_rest = np.where(on, left, np.where(off, 0.0, self.surf_rest))                # what stays wrong after
+            self.surf_fix = np.where(edge, self.rng.uniform(*SURF_NOTICE, k), self.surf_fix)
+            self.surf = np.where(on, h, np.where(off, 0.0, self.surf))
+            self.surf_t = np.where(on, self.rng.uniform(0.5, 3.0, k), np.where(off, self.rng.exponential(SURF_EVERY, k), self.surf_t))
+        self.surf_goal = np.where(self.surf_fix <= 0, self.surf_rest, self.surf_goal)
+        self.surf_err += (self.surf_goal - self.surf_err) * dt / 0.05
+        self.surf_slow += (self.surf_err - self.surf_slow) * dt / 0.1
+        self.z_est = self.z_est + self.surf_err
+        self.vz_est_n = self.vz_est_n + np.clip((self.surf_err - self.surf_slow) / 0.1, -1.5, 1.5)
 
     def _z_step(self, h, v):
         """sim.Sim.step's height part for one substep of length h, with the thrust already in self.ue."""
