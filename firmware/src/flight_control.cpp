@@ -431,9 +431,6 @@ void loop_400Hz(void) {
     // telemetry_fast();
     // telemetry();
 
-    // Pilot network: after the PID chain has set this loop's references
-    nn_pilot_update();
-
     uint32_t ce_time = micros();
     Dt_time          = ce_time - cs_time;
     // Slowest loop body since the black box last sampled (over 2500 us = a lost timer tick)
@@ -856,7 +853,8 @@ uint8_t auto_landing(void) {
         Thrust0 = Thrust0 * 0.999;
     }
     // Without the ToF: the slow thrust decay above keeps it sinking; touchdown when the thrust is well below hover
-    if ((tof_ok && Clearance < 0.1) || (!tof_ok && Thrust0 < 0.6f * hover_duty(Voltage))) {
+    // The network was trained to fly down to 5 cm (rl_pilot.CUT_M); the PID cuts at 10 and drops
+    if ((tof_ok && Clearance < (Nn_active ? 0.05f : 0.1f)) || (!tof_ok && Thrust0 < 0.6f * hover_duty(Voltage))) {
         flag          = 1;
         Landing_state = 0;
     } else
@@ -896,6 +894,9 @@ void rate_control(void) {
     float p_err, q_err, r_err, z_dot_err;
 
     // Rate Control. The pilot network drives the motors from the first loop of the take-off to the motor cut.
+    // It runs here, after the PID chain has set this loop's tilt targets and before the motors are written: in the loop it
+    // was trained for (until 0.10.x it ran after the motors, every 2nd loop).
+    nn_pilot_update();
     const bool nn_drive = Nn_active && (Mode == FLIGHT_MODE || Mode == AUTO_LANDING_MODE);
     if (!nn_drive && (Thrust_command / BATTERY_VOLTAGE < Motor_on_duty_threshold) && (Flip_flag == 0)) {
         reset_rate_control();

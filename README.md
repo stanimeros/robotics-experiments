@@ -24,6 +24,17 @@ The PID stays on board: it is what the network is measured against, and it takes
 4. **Do a task by itself.** For example map a room: fly a route, turn to measure the walls with the front sensor, avoid
    obstacles, come back and land.
 
+### Status (2026-12-17)
+- **Position hold works** (PID, firmware 0.10.0): first flight stayed within 0.11 x 0.17 m for 18 s. Height is the weak spot.
+- **Firmware 0.10.1**: take-off only needs the drone still, not flat (up to 5 deg tilted); "level" is remembered and corrected in
+  flight. Not flown yet.
+- **Network p13**: in the simulator about 25% better than the PID over take-off, hold, move and landing, on 768 unseen flights,
+  with no crashes. It does **not** pass the acceptance test yet: it rolls on 28 cm after the stick is let go (PID 18) and goes
+  4.6 cm past the take-off height (PID 1.0).
+- **Firmware 0.11.0** carries p13 for a first try (app switch Network; PID at power-on): `firmware/src/nn_core.hpp` runs it every
+  loop before the motors, checked against training by `nn/nn_core_check.py`. Not flown yet.
+- **Next**: the two failed points (late braking, take-off overshoot).
+
 ## What we changed over the original firmware
 Original: **https://github.com/m5stack/M5StampFly**. The PID and all its gains are the original ones.
 

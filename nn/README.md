@@ -21,7 +21,7 @@ Setup once: `uv venv .venv --python 3.12 && uv pip install --python .venv/bin/py
 on flights it never saw; only a network that passes goes on the drone.
 
 ```
-.venv/bin/python rl_pilot.py train --policy out/NAME.zip
+.venv/bin/python rl_pilot.py train --policy out/NAME.zip --steps 2e7   # all cores, fastest of CPU / CUDA / Mac GPU (farm.py; PILOT_CORES=N limits it)
 .venv/bin/python rl_pilot.py accept --policy out/NAME.zip
 .venv/bin/python rl_pilot.py export --policy out/NAME.zip
 ```

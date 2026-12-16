@@ -30,13 +30,13 @@
 volatile bool Holding = false;
 
 static float Err[2], Vel[2], Int[2];  // forward, right
-static bool Set = false, Fault = false;
+static bool Set = false, Fault = false, View = false;
 static float Centred_s = 0.0f, Fast_s = 0.0f;
 static float Steady_s = 0.0f, Level_s = 0.0f, Level_sum[2];
 
 void poshold_start(void) {
     for (int k = 0; k < 2; k++) Err[k] = Vel[k] = Int[k] = 0.0f;
-    Set = Fault = false;
+    Set = Fault = View = false;
     Centred_s = Fast_s = 0.0f;
     Steady_s = Level_s = Level_sum[0] = Level_sum[1] = 0.0f;
 }
@@ -46,6 +46,13 @@ bool poshold_level(float *roll, float *pitch) {
     *pitch = -Level_sum[0] / Level_s / 9.81f;  // forward = nose down
     *roll  = Level_sum[1] / Level_s / 9.81f;
     return true;
+}
+
+void poshold_state(float vel[2], float err[2], bool *view, bool *set) {
+    const bool on = Flow_ok && (Mode == FLIGHT_MODE || Mode == AUTO_LANDING_MODE);
+    for (int k = 0; k < 2; k++) vel[k] = on ? Vel[k] : 0.0f, err[k] = on && Set ? Err[k] : 0.0f;
+    *view = on && View;
+    *set  = on && Set;
 }
 
 void poshold_blocked(void) {
@@ -79,7 +86,7 @@ void poshold_update(float dt) {
             Vel[1] += 0.2f * (Flow_raw_vy - Vel[1]);
         }
     }
-    const bool view = millis() - good_ms < HOLD_BLIND_MS;
+    const bool view = View = millis() - good_ms < HOLD_BLIND_MS;
     if (!view)
         for (int k = 0; k < 2; k++) Vel[k] -= Vel[k] * fminf(dt * 2.0f, 1.0f);
 
@@ -88,7 +95,7 @@ void poshold_update(float dt) {
         Set    = false;
         Err[0] = Err[1] = 0.0f;
     }
-    if (pushed || Fault || Nn_active || Clearance < HOLD_MIN_M) return;
+    if (pushed || Fault || Clearance < HOLD_MIN_M) return;  // the network flies on these tilt targets too (trained so)
 
     float acc[2] = {Int[0], Int[1]};  // no view: only what it learned about being level
     if (view) {

@@ -8,4 +8,6 @@ void poshold_start(void);               // at takeoff
 void poshold_update(float dt);          // every loop, after the sticks and before the obstacle brake
 // Level error (rad) this flight's hold had to lean against, averaged over its steady part. false: not enough of it.
 bool poshold_level(float *roll, float *pitch);
+// For the pilot network: speed and distance from the spot (forward, right), sees the floor, has a spot
+void poshold_state(float vel[2], float err[2], bool *view, bool *set);
 void poshold_blocked(void);             // the obstacle brake took over: forget the spot ahead
