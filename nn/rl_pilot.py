@@ -50,11 +50,9 @@ ANGLE_KP, ALT_KP = 5.0, 0.38   # tilt error -> wanted rotation, height error -> 
 # Extra command-to-motor delay drawn per drone, in loops. 0 = its output drives the motors in the same loop, as the PID's:
 # the firmware must run it before the motors are written, every loop (until 0.9.6 it ran after them, every 2nd loop).
 DELAY = (0, 1)
-HEIGHT_LAG = (0.08, 0.25)  # s, late height reading per drone (sim3d.MAX_LAG_S). Firmware 0.9.4, hand test without props:
-                            # 0.16 (0.10-0.22). Before it the sensor driver averaged old readings: 0.38
-JERK_W = 2.0              # cost of thrust away from its own last 0.1 s: no sudden thrust. (p2 charged all thrust away from
-                          # hover instead, so correcting the height cost more than leaving it: 15-25 cm vs the PID's 10)
-EVAL_EVERY = 2_000_000
+HEIGHT_LAG = (0.0, 0.12)  # s, late height reading per drone (sim3d.MAX_LAG_S). Real take-offs (v10 flights 1-2: first peak
+                          # 40-42 cm, lowest after it 32-39) match 0-0.04; at 0.16 the same hop peaks at 56. Until p10: 0.08-0.25
+EVAL_EVERY = 1_000_000
 CRASH = 800.0             # more than it can lose by staying up (~670 steps of look-ahead), so a crash is never the way out
 ANCHOR = (0.5, 0.05)      # cost of moving away from the PID copy it started from: start -> halfway through training
 GAMMA = 0.9985            # ~2 s of look-ahead
@@ -66,16 +64,18 @@ TARGET_KL = 0.01          # an update stops once the pilot has changed this much
 # Exploration: size of the random change tried on each output (thrust, roll, pitch, yaw), fresh at every step. Held for
 # 0.2 s instead (p4), tilt never learned to damp its wobble: 135 -> 116 deg/s, against 91 -> 25 with fresh noise (p2a).
 EXPLORE = (0.2, 0.08, 0.08, 0.08)
-TOUCH_W = 400.0           # cost per m/s of touching down (0.3 m/s = 0.4 s of perfect flight)
-WASTE_W = 2.0             # power lost to motors working against each other
+LANDED_R = 1.5            # per step on the floor after landing: more than flying like the PID (1), less than flying perfectly (2),
+                          # or flying too low pays because it lands sooner
+ANCHOR_W = 0.2            # points per unit of distance from the PID copy, times ANCHOR
 
 # End to end: every episode starts on the floor. Take-off and landing are inputs the network
 # already knows, the wanted climb speed, eased near the ends: up at 0.4 m/s slowing towards a random height, down at
-# 0.3 m/s slowing towards the floor. Below CUT_M the motors are cut, and the drone resting there scores 1 per step.
+# 0.3 m/s slowing towards the floor. Below CUT_M the motors are cut, and the drone resting there scores LANDED_R per step.
 # The firmware must ask for the same speeds and cut at the same height (it cuts at 0.10 today: a drop).
-EPISODE_S = 16.0
+EPISODE_S = 18.0
+DOWN_S = 1.0  # in training a flight ends this long after landing
 TAKE_ALT = (0.5, 0.8)
-LAND_AT = (5.0, 8.0)
+LAND_AT = (5.0, 10.0)
 SLOPE = np.radians(7)  # it may start this tilted (a third of the flights up to this, the rest up to 2 deg); the firmware allows 5
 LAND_STICK = -0.75    # only says "down is held"; the speed is LAND_V
 CUT_M = 0.05
@@ -133,13 +133,55 @@ def truth(s, c):
         (s.k_mot - 1) * 5, np.eye(4)[ph]], 1), -5, 5).astype(np.float32)
 
 
-WOBBLE_W = 2.5            # wobble: 40 deg/s ~ 1. At 1 (100 deg/s ~ 1) the 15-20 deg/s it was left with cost next to nothing
+# ---- What "good" means: one formula per stage of the flight. The reward is made of it, and so is the comparison with the PID.
+#   J = sum of  weight x error / PID's typical error      1 = flies like the PID, 0 = perfect, lower is better
+TERMS = ("climb", "height", "place", "slip", "tilt", "nose", "wobble", "motors")
+STAGES = ("take-off", "hold", "move", "landing")
+# climb  m/s    vertical speed away from the wanted one      tilt    rad    tilt away from what the stick asks
+# height m      distance from the height to hold             nose    -      heading off / 0.1 rad, or turn rate off / 1 rad/s
+# place  m      distance from the spot to hold               wobble  rad/s  roll + pitch rotation
+# slip   m/s    sideways speed nobody asked for              motors  duty   change of each motor from loop to loop
+PID_ERR = np.array([  # the PID's average error per stage (pid_errors()), nose: at least 2 deg, less is not worth chasing
+    [0.2501, 1, 1, 0.1793, 1, 0.3491, 0.4604, 0.07774],
+    [0.2145, 0.09858, 0.1086, 0.1545, 1, 0.3491, 0.4436, 0.07882],
+    [0.1932, 0.06284, 1, 0.1121, 0.02273, 0.3491, 0.4842, 0.08123],
+    [0.2028, 1, 1, 0.1086, 1, 0.3491, 0.4495, 0.08007]], float)
+WEIGHTS = np.array([  # climb height place slip tilt nose wobble motors
+    [0.40, 0.00, 0.00, 0.25, 0.00, 0.10, 0.15, 0.10],   # take-off: rise at the wanted speed, straight up, calmly
+    [0.10, 0.30, 0.25, 0.10, 0.00, 0.10, 0.10, 0.05],   # hold: stay at the height and on the spot
+    [0.25, 0.10, 0.00, 0.20, 0.25, 0.10, 0.05, 0.05],   # move: do what the buttons ask, then stop soon
+    [0.30, 0.00, 0.00, 0.15, 0.00, 0.10, 0.10, 0.10]])  # landing: sink at the wanted speed, straight down; plus the touchdown:
+TOUCH_W, TOUCH_PID, LAND_STEPS = 0.25, 0.92, 1500        # speed onto the floor / the PID's, charged once for the whole landing
 
 
-def score(x):
-    """Reward for being x off: 1 = perfect, 0 = off by 1, and always less the further off. Slower below -1 but never flat:
-    wherever it was flat the network gave up (height in p5b: climbed to 2.5 m; heading in p8: a few drones 100 deg off)."""
-    return np.maximum(np.where(x > 2, -1 - 0.3 * (x - 2), 1 - x), -5)
+def stage_of(s, c):
+    move = (pushed(s) | (s.stick_r != 0) | c.following | (holding(s) & ~s.hold.set)) & (s.phase == FLYING)
+    return np.where(s.phase == TAKEOFF, 0, np.where(s.phase >= LANDING, 3, np.where(move, 2, 1)))
+
+
+def errors(s, c, dduty):
+    """n x 8, in the order of TERMS, from the simulator's true state. dduty: how much each motor changed (n x 4)."""
+    vz_cmd, eh = c._e[4], c._e[2]
+    dz = np.where(c.following | (s.phase != FLYING), 0.0, c.z_hold - s.z)
+    want = np.where(c.following | (s.phase != FLYING), vz_cmd, np.clip(dz, -0.4, 0.4))
+    roll_ref, pitch_ref = c.targets(s)
+    back, push = np.clip(s.hold.true_err, -0.3, 0.3), pushed(s)
+    return np.stack([
+        np.abs(s.vz - want), np.abs(dz), np.hypot(*s.hold.true_err.T),
+        np.where(push, 0.0, np.hypot(s.u - back[:, 0], s.v - back[:, 1])),
+        np.where(push, np.hypot(roll_ref - s.roll, pitch_ref - s.pitch), 0.0),
+        np.where(s.stick_r != 0, np.abs(s.r - S.YAW_TURN_RATE * s.stick_r) / 1.0, np.abs(eh) / 0.1),
+        np.abs(s.p) + np.abs(s.q), np.abs(dduty).mean(1)], 1)
+
+
+def formula(stage, x):
+    return (WEIGHTS[stage] * x / PID_ERR[stage]).sum(1)
+
+
+def points(J):
+    """Reward per step: 2 = perfect, 1 = like the PID. Slower below -1, never flat down to -5: where it was flat the network
+    gave up (height in p5b: climbed to 2.5 m; heading in p8: a few drones 100 deg off)."""
+    return np.maximum(np.where(J > 3, -1 - 0.3 * (J - 3), 2 - J), -5)
 
 
 def pushed(s):
@@ -158,12 +200,6 @@ def wrap(a):
 def mixer(T, R, P, Y):
     """Duty of FR, FL, RR, RL from thrust duty and pushes, with the firmware mixer's signs."""
     return np.stack([T - R + P + Y, T + R + P - Y, T - R - P - Y, T + R - P + Y], 1)
-
-
-def motor_waste(duty, s):
-    """Power (~ duty cubed, 1 = hover) spent on motors pulling unevenly: what calmer pushes save."""
-    d = duty / sim.hover_duty(s.vmeas)[:, None]
-    return (d ** 3).mean(1) - d.mean(1) ** 3
 
 
 class Pilot:
@@ -316,6 +352,11 @@ class PilotEnv(VecEnv):
         super().__init__(n, spaces.Box(-5, 5, (N_OBS + N_PRIV,), np.float32), spaces.Box(-1, 1, (N_ACT,), np.float32))
         self.ep_ret = np.zeros(n)
         self.ep_len = np.zeros(n, int)
+        # The first flight of each drone ends at a random time. Until p11 all started and ended together, so every batch (3 s)
+        # was all take-offs, or all hovering, or all landings, and each undid part of the last.
+        self.limit = self.rng.uniform(1.0, EPISODE_S, n)
+        self.last_duty = np.zeros((n, 4))
+        self.down_t = np.zeros(n)  # s since it landed: the flight ends soon after, sitting there teaches nothing
 
     def _reset(self, m):
         self.s.reset(m)
@@ -344,41 +385,22 @@ class PilotEnv(VecEnv):
         was_up, vz = ~s.on_ground, s.vz.copy()
         crashed = s.step4(duty)
         touch = np.where(was_up & s.on_ground & (s.t > 1), np.maximum(-vz, 0), 0.0)
-        da = np.abs(a - c.a_prev).sum(1)
-        recent = c.t_hist[(c.t_pos - 1 - np.arange(c.bin_len)) % len(c.t_hist)].mean(0)
         c.a_prev = a  # before the observation: like on the drone, it sees the output it just sent
         obs = c.obs(s)
-        er, ep, eh, e, vz_cmd = c._e
-        turning = s.stick_r != 0
-        yaw_err = np.where(turning, np.abs(s.r - S.YAW_TURN_RATE * s.stick_r) / 1.0, np.abs(eh) / 0.1)
-        cost = (WOBBLE_W * (np.abs(s.p) + np.abs(s.q)) / 1.75  # each term ~1 when clearly off
-                + 1.0 * da                                       # smooth motors
-                + 0.05 * (a[:, 1:] ** 2).sum(1)
-                + JERK_W * (a[:, 0] - recent) ** 2
-                + WASTE_W * motor_waste(duty, s))
+        stage = stage_of(s, c)
+        x = errors(s, c, duty - self.last_duty)
+        self.last_duty = duty
+        self.J = formula(stage, x)
+        rew = points(self.J)
         if self.anchor is not None:
-            cost = cost + self.anchor_w * ((a - np.clip(nn_forward(self.anchor, self._obs), -1, 1)) ** 2).sum(1)
-        # 1 = on target, -1 = 30 cm off or clearly the wrong speed. Real height, not the late reading; back to the target at
-        # up to 0.4 m/s, no rush.
-        dz = np.where(c.following, 0.0, c.z_hold - s.z)
-        v_want = np.where(c.following, vz_cmd, np.clip(dz, -0.4, 0.4))
-        # After the button is released (braking) speed counts double: its sum is the distance the drone carries on. Landing too.
-        height = 1 - np.abs(dz) / 0.15 - np.where(c.braking | (s.phase == LANDING), 1.0, 0.5) * np.abs(s.vz - v_want) / 0.3
-        # Take-off and landing: 0 = not moving at all. Against a fixed 0.3 m/s, hovering just above the floor cost little.
-        height = np.where((s.phase == TAKEOFF) | (s.phase == LANDING), 1 - np.abs(s.vz - vz_cmd) / np.maximum(np.abs(vz_cmd), 0.1), height)
-        # Sideways: the stick's tilt while it is pushed (or the floor is out of sight); centred, stop, then stay on the spot
-        # (real position and speed): 1 = there, 0 = 15 cm off or moving at 0.3 m/s.
-        back = np.clip(s.hold.true_err, -0.3, 0.3)
-        off = np.hypot(*s.hold.true_err.T) / 0.15 + np.hypot(s.u - back[:, 0], s.v - back[:, 1]) / 0.3
-        side = np.where(holding(s), off, (np.abs(er) + np.abs(ep)) / 0.06)
-        rew = (0.45 * score(1 - height) + 0.25 * score(side) + 0.1 * score(yaw_err)
-               + 0.2 * score(0.5 * cost))
+            rew = rew - ANCHOR_W * self.anchor_w * ((a - np.clip(nn_forward(self.anchor, self._obs), -1, 1)) ** 2).sum(1)
         # no points for being level and calm on the floor: some of p9's drones never took off
         rew = np.where((s.phase == TAKEOFF) & s.on_ground & (s.t > 0.5), np.minimum(rew, 0.0), rew)
-        rew = np.where(s.phase == LANDED, 1.0, rew) - CRASH * crashed - TOUCH_W * touch
+        rew = np.where(s.phase == LANDED, LANDED_R, rew) - CRASH * crashed - TOUCH_W * LAND_STEPS * touch / TOUCH_PID
         self.ep_ret += rew
         self.ep_len += 1
-        done = crashed | (s.t >= EPISODE_S)
+        self.down_t = np.where(s.phase == LANDED, self.down_t + DT, 0.0)
+        done = crashed | (s.t >= self.limit) | (self.down_t > DOWN_S)
         infos = [{} for _ in range(self.num_envs)]
         full = np.concatenate([obs, truth(s, c)], 1)
         if done.any():
@@ -388,7 +410,10 @@ class PilotEnv(VecEnv):
             self.ep_ret[done] = 0
             self.ep_len[done] = 0
             s.t[done] = 0
+            self.limit[done] = EPISODE_S
+            self.down_t[done] = 0
             self._reset(done)
+            self.last_duty[done] = c.duty[done]
             # obs() also advances the error memory: undo that for the drones still flying
             keep = {k: v.copy() for k, v in vars(c).items() if isinstance(v, np.ndarray) and v.shape[0] == self.num_envs}
             obs[done] = c.obs(s)[done]
@@ -444,6 +469,12 @@ class Curriculum(BaseCallback):
         return True
 
 
+def pid_errors():
+    """What PID_ERR and TOUCH_PID are made of: run again after changing the simulator, the PID or the stages."""
+    rs = [run("pid", seed=sd, lag=HEIGHT_LAG, **SCENARIOS[k]) for sd in (31, 32) for k in ("+ weak motor / sag / calibration / air", "+ hits")]
+    return np.mean([r["x"] for r in rs], 0), float(np.mean([r["touch"] for r in rs]))
+
+
 class KeepBest(BaseCallback):
     """Every `every` steps: fly the hardest scenarios in the sim and save the network if it is the best so far.
     PPO can get worse with more training (h4L collapsed after 8M steps), so the end of a run is not the result."""
@@ -464,13 +495,16 @@ class KeepBest(BaseCallback):
         missed = sum(128 - x["crashes"] - x["landed"] for x in r)  # up but never landed
         if not hasattr(self, "pid"):
             self.pid = [run("pid", lag=HEIGHT_LAG, **SCENARIOS[k]) for k in ("+ weak motor / sag / calibration / air", "+ hits")]
-        # each goal relative to the PID on the same flights (1 = as good); a crash or a missed landing costs more than any gain
-        rel = [x[k] / max(y[k], 1e-3) for x, y in zip(r, self.pid) for k, _, _ in GOALS]
+        J, P = np.mean([x["J"] for x in r], 0), np.mean([x["J"] for x in self.pid], 0)
+        rel = J / P  # per stage, 1 = as good as the PID on the same flights
         score = crashes + 0.5 * missed + 10 * float(np.mean(np.minimum(np.nan_to_num(rel, nan=3.0), 3.0)))  # lower is better
         best = self.best is None or score < self.best
-        print(f"eval {self.num_timesteps / 1e6:.1f}M: crashes {crashes}/256, tilt {r[0]['tilt']:.2f}/{r[1]['tilt']:.2f} deg, "
-              f"drift {r[0]['drift']:.1f}/{r[1]['drift']:.1f} cm, stops in {r[0]['stop']:.0f} cm, height {r[0]['height']:.1f}/{r[1]['height']:.1f} cm, bob {r[0]['bob']:.0f}/{r[1]['bob']:.0f} cm/s, wobble {r[0]['wobble']:.0f}/{r[1]['wobble']:.0f} deg/s, "
-              f"heading {r[0]['heading']:.1f} deg, landed {sum(x['landed'] for x in r)}/256 at {r[0]['touch']:.2f} m/s, carries on {r[0]['coast']:.1f} cm, score {score:.1f}{'  <- best, saved' if best else ''}", flush=True)
+        print(f"eval {self.num_timesteps / 1e6:.1f}M: crashes {crashes}/256, landed {sum(x['landed'] for x in r)}/256 | vs PID (1 = same, lower is better): "
+              + ", ".join(f"{k} {v:.2f}" for k, v in zip(STAGES, rel)) + f" | score {score:.1f}{'  <- best, saved' if best else ''}", flush=True)
+        worst = [(rel_x, STAGES[q], TERMS[k]) for q in range(4) for k in range(len(TERMS)) if WEIGHTS[q, k] > 0
+                 for rel_x in [WEIGHTS[q, k] * (np.mean([x["x"][q, k] for x in r]) - np.mean([x["x"][q, k] for x in self.pid])) / PID_ERR[q, k]]]
+        print("     loses most on: " + ", ".join(f"{a} {b} {v:+.2f}" for v, a, b in sorted(worst)[::-1][:3])
+              + "; gains most on: " + ", ".join(f"{a} {b} {v:+.2f}" for v, a, b in sorted(worst)[:3]), flush=True)
         if best:
             self.best = score
             self.model.save(self.path)
@@ -592,7 +626,8 @@ def train(steps, path):
     set_exploration(model)
     for k in ("randomised drones", "+ hits"):  # the bar to beat
         r = run("pid", lag=HEIGHT_LAG, **SCENARIOS[k])
-        print(f"PID, {k}: " + ", ".join(f"{a} {v:.2f}" for a, v in r.items()), flush=True)
+        print(f"PID, {k}: " + ", ".join(f"{a} {v:.2f}" for a, v in zip(STAGES, r["J"])) + " | "
+              + ", ".join(f"{a} {v:.2f}" for a, v in r.items() if np.isscalar(v)), flush=True)
     kb = KeepBest(EVAL_EVERY, path)
     kb.model, kb.num_timesteps, kb.next = model, 0, 0
     kb._on_step()  # the copy is the first "best"
@@ -645,6 +680,7 @@ def run(ctl, n=128, seed=7, randomize=True, d=0.0, hits=False, seconds=22.0, w=N
     crashed = np.zeros(n, bool)
     tilt, head, hgt, refs, angs, wob, bob, calm, power, coast, steps = ([] for _ in range(11))
     prev_duty, prev_brake = None, np.zeros(n, bool)
+    sum_x, cnt = np.zeros((4, len(TERMS))), np.zeros(4)  # errors per stage
     slid = np.zeros((n, 2))  # sideways during take-off
     drift, stops, roll_on, prev_set, was_pushed = [], [], np.full(n, np.nan), np.zeros(n, bool), np.zeros(n, bool)
     rel_z, rel_dir = np.zeros(n), np.zeros(n)
@@ -668,6 +704,11 @@ def run(ctl, n=128, seed=7, randomize=True, d=0.0, hits=False, seconds=22.0, w=N
         touch[hit] = np.where(was_up, vz_before, 0.0)[hit]
         up = ~crashed & (s.phase != LANDED) & ~s.on_ground
         if prev_duty is not None:
+            st, x = stage_of(s, c), errors(s, c, duty - prev_duty)
+            for q in range(4):
+                k_ = up & (st == q)
+                sum_x[q] += x[k_].sum(0)
+                cnt[q] += k_.sum()
             calm.append(np.where(up, ((duty - prev_duty) ** 2).mean(1), np.nan))
         prev_duty = duty.copy()
         power.append(np.where(up, ((duty / sim.hover_duty(s.vmeas)[:, None]) ** 3).mean(1), np.nan))
@@ -726,6 +767,9 @@ def run(ctl, n=128, seed=7, randomize=True, d=0.0, hits=False, seconds=22.0, w=N
     ok = (s.phase == LANDED) & ~crashed
     out["landed"] = int(ok.sum())
     out["touch"] = float(np.nanmedian(-touch[ok])) if ok.any() else np.nan  # m/s onto the floor
+    out["x"] = sum_x / np.maximum(cnt, 1)[:, None]
+    out["J"] = (WEIGHTS * out["x"] / PID_ERR).sum(1)
+    out["J"][3] += TOUCH_W * out["touch"] / TOUCH_PID if ok.any() else np.nan
     out["step"] = float(np.nanmean(np.array(steps)))
     out["take_s"] = float(np.nanmean(np.where(crashed, np.nan, take_t)))
     out["dip"] = 100 * float(np.mean(dip[~crashed])) if (~crashed).any() else np.nan
@@ -744,8 +788,8 @@ GOALS = (("over", "take-off, past its height", "cm"), ("dip", "take-off, sinking
 
 def accept(path, seeds=(101, 102, 103), n=128):
     """Pass only if, on flights never used in training or for picking the best: no more crashes and missed landings than the
-    PID, nothing clearly worse (over 5% and over a margin too small to notice), and at least three goals 10% better
-    (calmer motors do not count: the simulated PID passes on more sensor noise than the real one may)."""
+    PID, no stage's formula worse, 10% better on average, and no goal below clearly worse (over 5% and over a margin too small
+    to notice)."""
     small = dict(slide=2, drift=1, stop=2, step=1, over=1, dip=1, heading=0.5, touch=0.05, coast=1, tilt=0.2, height=0.5, wobble=2, calm=0.5, power=0.5)
     w, res = mlp_weights(path), {}
     for ctl in ("pid", "nn"):
@@ -753,12 +797,16 @@ def accept(path, seeds=(101, 102, 103), n=128):
         rs = [run(ctl, n=n, seed=sd, lag=HEIGHT_LAG, **SCENARIOS[k], **kw) for sd in seeds for k in ("randomised drones", "+ hits")]
         res[ctl] = {k: float(np.nanmean([r[k] for r in rs])) for k, _, _ in GOALS}
         res[ctl]["crashes"] = sum(r["crashes"] for r in rs)
+        res[ctl]["J"] = np.mean([r["J"] for r in rs], 0)
         res[ctl]["down"] = sum(r["landed"] for r in rs)
         total = n * len(rs)
     p, q = res["pid"], res["nn"]
     print(f"{pathlib.Path(path).name}: {total} unseen flights each\n{'':30s}{'PID':>8s}{'network':>9s}")
     print(f"{'crashes':30s}{p['crashes']:8d}{q['crashes']:9d}\n{'landed':30s}{p['down']:8d}{q['down']:9d}")
     worse, better = [], []
+    rel = q["J"] / p["J"]
+    for k, a, b, v in zip(STAGES, p["J"], q["J"], rel):  # the formulas: no stage worse, 10% better on average
+        print(f"{k + ', formula':30s}{a:8.2f}{b:9.2f}  {'worse' if v > 1.02 else 'better' if v < 0.9 else ''}")
     for k, label, unit in GOALS:
         mark = ""
         if not q[k] <= max(1.05 * p[k], p[k] + small[k]):
@@ -768,10 +816,10 @@ def accept(path, seeds=(101, 102, 103), n=128):
             better.append(label)
             mark = "better"
         print(f"{label + ', ' + unit:30s}{p[k]:8.2f}{q[k]:9.2f}  {mark}")
-    # it trains on 16 s flights: 2 minutes must not bring out anything new
+    # it trains on 18 s flights: 2 minutes must not bring out anything new
     far = run("nn", n=64, seed=201, w=w, delay=DELAY, lag=HEIGHT_LAG, seconds=130, land_at=120, **SCENARIOS["randomised drones"])
     print(f"{'2-minute flights, of 64':30s}{'':8s}{far['landed']:9d}  landed, {far['crashes']} crashed, height error {far['height']:.1f} cm")
-    ok = (far["landed"] == 64) and q["crashes"] <= p["crashes"] and q["down"] >= p["down"] and not worse and len(better) >= 3
+    ok = (far["landed"] == 64) and q["crashes"] <= p["crashes"] and q["down"] >= p["down"] and not worse and (rel <= 1.02).all() and rel.mean() <= 0.9
     print("PASS" if ok else "FAIL: do not put it on the drone")
     return ok
 
