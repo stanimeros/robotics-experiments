@@ -23,7 +23,6 @@
 #include "sensor.hpp"
 #include "baro.hpp"
 #include "nn_pilot.hpp"
-#include "height_est.hpp"
 
 #define SAMPLE_DIVIDER 16     // 400 Hz / 16 = 25 Hz: about 60 s fits in RAM (longer flights keep the last 60 s)
 #define SAMPLE_HZ      (400 / SAMPLE_DIVIDER)
@@ -34,10 +33,7 @@
 #define HEAP_RESERVE   (80 * 1024)  // left for WiFi and BLE
 #define SECTOR         4096
 #define BB_MAGIC       0x42424653u  // "SFBB"
-#define BB_VERSION     7  // 2: + below_cm, sr (34 bytes). 3: + accel, barometer, raw ToF mm (48). 4: + height NN (52).
-                          // 5: pilot network (4 outputs) + slowest loop (56)
-                          // 6: the second height estimate, the flying climb speed, mean upward push (64)
-                          // 7: as 6, a fresh start from fw 0.9.5 on
+#define BB_VERSION     8  // a new number when Sample changes: the drone then ignores its older flights
 
 // Keep in sync with tools/pull_blackbox.py
 struct __attribute__((packed)) Sample {
@@ -60,11 +56,9 @@ struct __attribute__((packed)) Sample {
     int8_t nn[4];                   // pilot network (shadow) outputs * 100: thrust, roll, pitch, yaw push
     uint16_t nn_us;                 // its forward pass time, microseconds
     uint16_t loop_max_us;           // slowest loop body since the previous sample (> 2500: a lost timer tick)
-    int16_t est_mm, est_mm_s;       // second height estimate and climb speed (height_est.cpp, not flown on)
     int16_t vz_mm_s;                // climb speed the PID uses (Alt_velocity)
-    int16_t push_mg;                // mean upward push since the previous sample, g * 1000
 };
-static_assert(sizeof(Sample) == 64, "sample must stay 64 bytes");
+static_assert(sizeof(Sample) == 58, "sample must stay 58 bytes");
 
 struct __attribute__((packed)) Header {
     uint32_t magic;
@@ -198,10 +192,7 @@ void blackbox_sample(void) {
     s.nn_us       = Nn_us;
     s.loop_max_us = Loop_max_us;
     Loop_max_us   = 0;
-    s.est_mm   = clamp16(Est_height * 1000.0f);
-    s.est_mm_s = clamp16(Est_climb * 1000.0f);
     s.vz_mm_s  = clamp16(Alt_velocity * 1000.0f);
-    s.push_mg  = clamp16(height_est_push_g() * 1000.0f);
     Head = Head + 1;
 }
 

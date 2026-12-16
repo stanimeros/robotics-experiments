@@ -29,7 +29,6 @@
 #include "tof.hpp"
 #include "flight_control.hpp"
 #include "rc.hpp"
-#include "height_est.hpp"
 
 Madgwick Drone_ahrs;
 Alt_kalman EstimatedAltitude;
@@ -260,7 +259,6 @@ float sensor_read(void) {
     if ((Mode == PARKING_MODE) && (Mode != preMode))  // モードが遷移した時Static変数を初期化する。外れ値除去のバグ対策
     {
         first_flag   = 0;
-        height_est_reset();
         old_range[0] = 0;
         old_range[1] = 0;
         old_range[2] = 0;
@@ -432,10 +430,6 @@ float sensor_read(void) {
         else
             first_flag = 1;
         Altitude2 = EstimatedAltitude.Altitude;
-        // Recorded only (height_est.hpp). The upward push in g, scaled so that it read 1 at the calibration on the ground
-        if (Accel_z_offset < -0.5f)
-            height_est_update((float)(Range + Surface_offset_mm) / 1000.0f,
-                              Accel_z / Accel_z_offset * cosf(Roll_angle) * cosf(Pitch_angle), Interval_time);
         // MAX_ALTを超えたら高度下げる（自動着陸）
         if ((Altitude2 > ALT_LIMIT && Alt_flag >= 1 && Flip_flag == 0) || RawRange == 0)
             Range0flag++;

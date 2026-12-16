@@ -288,7 +288,7 @@ void init_copter(void) {
     // Flight recorder, after BLE and WiFi have taken their memory
     blackbox_init();
 
-    // Pilot network, shadow mode (only recorded, never drives the motors)
+    // Pilot network: flies when chosen in the app, otherwise only recorded
     nn_pilot_init();
 
     // 割り込み設定
@@ -431,7 +431,7 @@ void loop_400Hz(void) {
     // telemetry_fast();
     // telemetry();
 
-    // Pilot network in shadow mode: after the PID chain has set this loop's references
+    // Pilot network: after the PID chain has set this loop's references
     nn_pilot_update();
 
     uint32_t ce_time = micros();

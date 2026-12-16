@@ -1,12 +1,32 @@
 # stampfly-neural-pilot
 
-An end-to-end project on the [M5Stack StampFly](https://github.com/m5stack/M5StampFly) (a 37 g ESP32-S3 quadcopter):
-a neural network, trained with reinforcement learning (PPO) in a simulator, that replaces the drone's whole PID chain
-and flies it from a phone app's sticks.
+A neural network that flies a [M5Stack StampFly](https://github.com/m5stack/M5StampFly) (a 37 g ESP32-S3 quadcopter) from a
+phone app's sticks, in place of the drone's whole PID chain.
+
+## Goal
+The network starts as a copy of the PID, then explores in a simulator (reinforcement learning, PPO) how to fly better than it:
+
+- smoother flight, less wobble
+- softer take-off and landing
+- follows the sticks more closely and stops sooner when they are released
+- holds its height when it passes over a step or furniture
+- uses less battery
+
+The PID stays on board: it is what the network is measured against, and it takes over and lands if the network gets into trouble.
+
+## What we changed over the original firmware
+Original: **https://github.com/m5stack/M5StampFly**. The PID and all its gains are the original ones.
+
+- **Fixes:** the height sensor answered late, turns were read 16% short, a landing could cut the motors in mid-air.
+- **Flight:** the up/down buttons set the climb speed directly, the nose holds its direction, height is kept over furniture,
+  and take-off no longer overshoots.
+- **New:** phone app over Bluetooth, failsafes and a front obstacle stop, a flight recorder, updates over WiFi, and the pilot network.
+
+Settings and reasons: [docs/tuned-pid.md](docs/tuned-pid.md). Every firmware change: [firmware/README.md](firmware/README.md).
 
 ```
 phone app ──BLE──▶ drone (ESP32-S3) ──▶ 4 motors
-  sticks              PID chain today; pilot network in shadow mode, recording what it would do
+  sticks              PID chain, or the pilot network (chosen in the app)
                         │
                         └─ black box ──WiFi──▶ Mac: logs ──▶ simulator calibration ──▶ PPO training ──▶ weights ─┐
                                                                                                                  │
@@ -16,11 +36,11 @@ phone app ──BLE──▶ drone (ESP32-S3) ──▶ 4 motors
 ## Layout
 | Folder | What |
 |---|---|
-| [`firmware/`](firmware/) | Drone firmware (PlatformIO): flight control, BLE link, failsafes, black box, the network in shadow mode |
-| [`nn/`](nn/) | Simulator calibrated on the black box, PPO training of the pilot network, anomaly detector |
+| [`firmware/`](firmware/) | Drone firmware (PlatformIO): flight control, BLE link, failsafes, black box, the pilot network |
+| [`nn/`](nn/) | Simulator calibrated on the black box, PPO training of the pilot network |
 | [`app/`](app/) | Flutter app: finds the drone over BLE, sticks, Hop / Land / Kill, live telemetry |
 | [`tools/`](tools/) | `pull_blackbox.py`: pulls the drone's recorded flights over WiFi into `logs/blackbox/vN/` |
-| [`docs/`](docs/) | The RoboLink BLE protocol between devices and the app |
+| [`docs/`](docs/) | The RoboLink BLE protocol, and [what we changed over the original PID](docs/tuned-pid.md) |
 
 Flight logs, hardware notes and firmware backups stay local (gitignored).
 
@@ -31,17 +51,11 @@ Flight logs, hardware notes and firmware backups stay local (gitignored).
    hits) and contains the firmware's PID chain ported 1:1. Its numbers come from the logs: hover thrust vs battery,
    air turbulence, rotation strength and motor lag from the bursts, the restoring push when moving sideways.
    `nn/sim3d_check.py` flies the logged sticks through the simulated PID and compares with the real flights.
-3. **PPO.** `nn/rl_pilot.py` trains a 21 -> 64 -> 64 -> 4 network (thrust and roll/pitch/yaw push, limited, through
-   the firmware mixer) on thousands of randomised drones: warm start by copying the PID, then PPO with a curriculum
+3. **PPO.** `nn/rl_pilot.py` trains a small network (64 -> 64, thrust and roll/pitch/yaw push, limited, through the
+   firmware mixer) on thousands of randomised drones: it starts as a copy of the PID, then PPO improves it with a curriculum
    of problems seen in the logs (weak motor, battery sag, calibration error, air, hits).
-4. **Shadow mode.** The exported network runs on the drone next to the PID and only records its decisions.
-5. **Then it flies** (next): a PID / network switch in the app, tethered, with automatic fallback to the PID.
-
-## Status
-- PID flies; the network runs in shadow mode. First PPO run: tilt on par with the PID, heading and height not yet.
-- Found through the black box and fixed in the firmware: the "400 Hz" loop ran at 338 Hz (I2C sensors stalled it),
-  the attitude filter under-read every turn by 16% (fixed 400 Hz step), sticks and the obstacle stop were off while
-  landing.
+4. **Test.** It must beat the PID on simulated flights it never saw before it goes on the drone.
+5. **Fly.** PID / network switch in the app; on any trouble the PID takes over and lands.
 
 ## Safety
 Props off for first tests, then a short tether. The app's Kill button cuts the motors; the drone lands by itself when

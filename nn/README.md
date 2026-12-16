@@ -1,7 +1,7 @@
 # StampFly neural networks
 
 Tools trained on the Mac from the black box logs (`tools/pull_blackbox.py` -> `logs/blackbox/vN/`).
-Goal: one network that replaces the whole PID chain (sticks -> 4 motors), first in shadow mode on the drone.
+Goal: one network that replaces the whole PID chain (sticks -> 4 motors).
 
 Setup once: `uv venv .venv --python 3.12 && uv pip install --python .venv/bin/python numpy pandas torch gymnasium stable-baselines3 matplotlib`
 
@@ -15,11 +15,13 @@ Setup once: `uv venv .venv --python 3.12 && uv pip install --python .venv/bin/py
 - `sim3d_check.py`: flies the logged sticks through the simulated PID and compares tilt, rotation and stick
   following with the real flights.
 
-## Anomaly detector
+## Pilot network
 
-`anomaly.py` predicts the next sample from the last 0.2 s; a large error relative to normal is an alarm, labelled
-attitude / height / accel / tof. Evaluated leave-one-flight-out, with plots in `out/`.
+`rl_pilot.py`: copies the PID (docs/tuned-pid.md), then PPO improves it on whole simulated flights. `accept` compares it with the PID
+on flights it never saw; only a network that passes goes on the drone.
 
 ```
-.venv/bin/python anomaly.py            # score every v3/v4 flight with a model that never saw it
+.venv/bin/python rl_pilot.py train --policy out/NAME.zip
+.venv/bin/python rl_pilot.py accept --policy out/NAME.zip
+.venv/bin/python rl_pilot.py export --policy out/NAME.zip
 ```

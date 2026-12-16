@@ -1,6 +1,6 @@
 # StampFly firmware
 
-The drone side of the project: flight control (the PID chain today, the pilot network in shadow mode), the BLE link to
+The drone side of the project: flight control (the PID chain, or the pilot network), the BLE link to
 the app, failsafes, and the black box flight recorder that everything in `../nn/` is calibrated on.
 
 **Hardware:** M5Stamp Fly v1.1 (ESP32-S3, IMU, barometer, ToF distance sensors facing down and forward, 300mAh LiPo; no optical flow, so no position hold). iPhone with the app in `app/`.
@@ -11,12 +11,9 @@ Based on [m5stack/M5StampFly](https://github.com/m5stack/M5StampFly) (MIT, origi
 - `src/rc.cpp`: the ESP-NOW joystick link is replaced by BLE using the [RoboLink protocol](../docs/robolink-protocol.md).
 - `src/mission.cpp` (new): the hop mission and failsafes; sticks and the obstacle stop also work while landing.
 - `src/blackbox.cpp` (new): flight recorder (25 Hz, plus one 2 s fast tilt burst per flight), pulled over WiFi.
-- `src/i2c_task.cpp` (new): the slow I2C sensors (ToFs, barometer, battery) on their own core. Reading them in the
-  flight loop made it run at 338 Hz with 5 ms gaps instead of 400 Hz.
 - `src/sensor.cpp`: the attitude filter gets the real time step (it assumed 400 Hz, so every turn read 16% short).
-- `src/nn_pilot.cpp` (new): the pilot network in **shadow mode**: it computes thrust and roll/pitch/yaw push next to
-  the PID every 2nd loop and only records them. Weights come from `../nn/rl_pilot.py export`.
-- Height hold: barometer + ToF, surface steps (tables, beds) kept out of the height; tuned gains.
+- `src/nn_pilot.cpp` (new): the pilot network. Flies when chosen in the app (PID at power-on), otherwise only recorded.
+- Flight behaviour (PID gains are the original ones): see [docs/tuned-pid.md](../docs/tuned-pid.md).
 - `platformio.ini`: platform and libraries pinned. The newest ESP32 platform does not build this code.
 
 ## Behaviour
@@ -25,11 +22,12 @@ Based on [m5stack/M5StampFly](https://github.com/m5stack/M5StampFly) (MIT, origi
 | **Hop** in the app | Calibrates first on the ground (about 3.5 s, app shows PREPARING: keep it flat and still), then spins up (about 2.5 s), takes off to 0.60 m, hovers 15 s, lands by itself. Touch any control and it stays up under your control until you land. Land or Kill during PREPARING cancels the takeoff |
 | **Land** | Auto landing (descends about 0.15 m/s) |
 | **Kill** (hold) | Motors off immediately |
-| **Drag pad** / **▲ ▼** while flying | Tilts up to about 5° toward the drag (gentle mode); ▲ ▼ climb or sink at up to 0.4 m/s and hold where released (max 1.2 m). Height is from the down ToF; when it jumps (onto a bed or table) and the barometer says the drone did not move, the height is kept. Release = level and hover (it will drift: no position hold yet). The first stick input turns the hop timer off |
+| **Drag pad** / **▲ ▼** while flying | Tilts up to 11.5° toward the drag; ▲ ▼ climb or sink at up to 0.4 m/s and hold where released (max 1.2 m). Flying onto a bed or table, the height is kept (steps over 25 cm). Release = level and hover (it will drift: no position hold). The first stick input turns the hop timer off |
 | No heartbeat from the app for 0.5 s (app closed, phone locked, out of range) | Auto landing |
 | Something within 0.40 m in front (front ToF, about 10 Hz in flight) | Forward drag ignored; within 0.25 m it tilts back gently. Front only: sides and back are unprotected, thin things (cables, chair legs) may be missed |
 | Tilt over 60° | Motors off |
-| Above 1.2 m, or battery low | Auto landing |
+| Above 1.5 m | Sinks gently back |
+| Battery low, height sensor silent, or barometer over 2.5 m | Auto landing |
 | Button on the StampS3 | Reboots (motors off) |
 
 Takeoff is refused unless the drone is parked, the app is connected, the battery is at least 3.7 V, and the drone is level.

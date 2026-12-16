@@ -1,9 +1,10 @@
 # PID flight settings (firmware 0.9.6)
 
-The PID to beat with the pilot network: the maker's PID and gains, plus the few changes that made a big difference. Compared on
+Original code: **https://github.com/m5stack/M5StampFly** (compared against its commit `2b96752`). This is the PID to beat with
+the pilot network: the original PID and gains, plus the few changes below that made a big difference. Compared on
 the drone on 2026-12-16: 0.9.5 (the maker's behaviour, only bug fixes) flew clearly worse (black box v7 flight 1).
 
-## Flight changes kept
+## What we changed over the original: flight
 
 | Change | Settings | Without it |
 |---|---|---|
@@ -13,7 +14,7 @@ the drone on 2026-12-16: 0.9.5 (the maker's behaviour, only bug fixes) flew clea
 | Height loops held empty on the floor during take-off | below 0.10 m | hop overshot 0.4 -> 0.85 m (early flights) |
 | Hover thrust 97% of the maker's model | `HOVER_SCALE` | take-off overshoot 0.4 -> 0.63 m (early flights) |
 
-## Bug fixes
+## What we changed over the original: bug fixes
 
 - Height sensor histogram merging off (delay ~0.4 s -> ~0.16 s).
 - Real loop time in the attitude filter (turns read 16% short).
@@ -25,7 +26,7 @@ the drone on 2026-12-16: 0.9.5 (the maker's behaviour, only bug fixes) flew clea
 - Corrections scaled by battery voltage: 3.7 V / measured, 0.85-1.2 (changes them by -12% at 4.2 V, +9% at 3.4 V).
 - Height target at most 0.25 m ahead (`ALT_REF_LEAD`): no effect once the buttons set the speed.
 
-## Not PID, the same for every pilot
+## What we changed over the original: not the PID, the same for every pilot
 
 Sticks (`STICK_TILT_SCALE` 0.32, `STICK_EXPO` 0.5, `STICK_CLIMB_SCALE` 0.75, turn 90 deg/s), level trim before take-off, height
 limits, failsafes, obstacle stop, `-O2`.
