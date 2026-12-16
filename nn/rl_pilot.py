@@ -46,8 +46,11 @@ ANGLE_KP, ALT_KP = 5.0, 0.38   # tilt error -> wanted rotation, height error -> 
 # the real PID (14 deg/s) matches it at 0. Up to 5 loops (15 ms) covers it with margin.
 DELAY = (1, 5)
 HEIGHT_LAG = (0.05, 0.4)  # s, late height reading per drone (sim3d.MAX_LAG_S)
-THRUST_W = 0.3            # cost of thrust away from hover: smooth height, no full/zero swings (h5 on the real drone)
-ANCHOR = (1.0, 0.1)       # cost of moving away from the PID copy it started from, start -> end of training
+JERK_W = 2.0              # cost of thrust away from its own last 0.1 s: no sudden thrust. (p2 charged all thrust away from
+                          # hover instead, so correcting the height cost more than leaving it: 15-25 cm vs the PID's 10)
+EVAL_EVERY = int(float(__import__("os").environ.get("PILOT_EVAL", 2e6)))
+CRASH = 200.0             # more than any flight can lose by staying up
+ANCHOR = tuple(map(float, __import__("os").environ.get("PILOT_ANCHOR", "1.0,0.1").split(",")))       # cost of moving away from the PID copy it started from, start -> end of training
 GAMMA = 0.997             # ~2 s of look-ahead at 165 Hz; 0.99 (0.6 s) is too short with a height reading 0.3 s late
 
 # End to end (PILOT_E2E=1): every episode starts on the floor. Take-off and landing are inputs the network already
@@ -273,6 +276,7 @@ class PilotEnv(VecEnv):
                 duty = np.where((s.phase == LANDED)[:, None], 0.0, duty)  # the firmware cut the motors
             crashed |= s.step4(duty)
         da = np.abs(a - c.a_prev).sum(1)
+        recent = c.t_hist[(c.t_pos - 1 - np.arange(c.bin_len)) % len(c.t_hist)].mean(0)
         c.a_prev = a  # before the observation: like on the drone, it sees the output it just sent
         obs = c.obs(s)
         er, ep, eh, e, vz_cmd = c._e
@@ -282,15 +286,20 @@ class PilotEnv(VecEnv):
         # crashing (round 1's mostly negative reward made an early crash the cheaper way out).
         cost = ((np.abs(er) + np.abs(ep)) / 0.1                  # tilt follows the stick (6 deg total ~ 1)
                 + np.minimum(yaw_err, 3)                         # turn rate / heading hold
-                + 1.5 * (np.abs(np.where(c.following, 0.0, c.z_hold - s.z)) / 0.15 + np.abs(s.vz - vz_cmd) / 0.3)  # height
                 + WOBBLE_W * (np.abs(s.p) + np.abs(s.q)) / 1.75  # no wobble: 100 deg/s ~ 1 (round 2 rocked at 40-60 deg/s)
                 + 1.0 * da                                       # smooth motors
-                + 0.05 * (a ** 2).sum(1) + THRUST_W * a[:, 0] ** 2)
+                + 0.05 * (a[:, 1:] ** 2).sum(1)
+                + JERK_W * (a[:, 0] - recent) ** 2)
         if self.anchor is not None:
             cost = cost + self.anchor_w * ((a - np.clip(nn_forward(self.anchor, self._obs), -1, 1)) ** 2).sum(1)
-        rew = np.exp(-0.5 * cost) - 50 * crashed
+        # Height apart and in a straight line, so being further off always costs more: 1 = on target, -1 = 30 cm off or
+        # clearly the wrong speed. Real height, not the late reading; back to the target at up to 0.4 m/s, no rush.
+        dz = np.where(c.following, 0.0, c.z_hold - s.z)
+        v_want = np.where(c.following, vz_cmd, np.clip(dz, -0.4, 0.4))
+        height = np.maximum(1 - np.abs(dz) / 0.15 - 0.5 * np.abs(s.vz - v_want) / 0.3, -1)
+        rew = 0.5 * np.exp(-0.5 * cost) + 0.5 * height - CRASH * crashed
         if E2E:
-            rew = np.where(s.phase == LANDED, 1.0, rew) - 50 * crashed * (s.phase == LANDED)
+            rew = np.where(s.phase == LANDED, 1.0, rew) - CRASH * crashed * (s.phase == LANDED)
         self.ep_ret += rew
         self.ep_len += 1
         done = crashed | (s.t >= (E2E_S if E2E else EPISODE_S))
@@ -372,7 +381,7 @@ class KeepBest(BaseCallback):
         r = [run("nn", w=w, delay=DELAY, lag=HEIGHT_LAG, **SCENARIOS[k]) for k in ("+ weak motor / sag / calibration / air", "+ hits")]
         crashes = sum(x["crashes"] for x in r)
         missed = sum(128 - x["crashes"] - x.get("landed", 128 - x["crashes"]) for x in r)  # e2e: up but never landed
-        score = crashes + 0.5 * missed + sum(x["tilt"] + x["height"] / 2 + x["bob"] / 5 + x["wobble"] / 5 for x in r)  # lower is better
+        score = crashes + 0.5 * missed + sum(x["tilt"] + x["height"] + x["bob"] / 5 + x["wobble"] / 5 for x in r)  # lower is better
         best = self.best is None or score < self.best
         print(f"eval {self.num_timesteps / 1e6:.1f}M: crashes {crashes}/256, tilt {r[0]['tilt']:.2f}/{r[1]['tilt']:.2f} deg, "
               f"height {r[0]['height']:.1f}/{r[1]['height']:.1f} cm, bob {r[0]['bob']:.0f}/{r[1]['bob']:.0f} cm/s, wobble {r[0]['wobble']:.0f}/{r[1]['wobble']:.0f} deg/s, "
@@ -480,7 +489,7 @@ class FromPid(BaseCallback):
         return True
 
 
-def train(steps, resume=None):
+def train(steps, resume=None, pid_copy=None):
     """Fresh: warm start + curriculum. Resume: continue a saved network at full difficulty, smaller steps.
     Either way POLICY ends up as the best network seen by KeepBest, not the last one."""
     from stable_baselines3 import PPO
@@ -490,20 +499,24 @@ def train(steps, resume=None):
     if resume:
         model = PPO.load(resume, env=env, device="cpu", learning_rate=1e-4, gamma=GAMMA)
         env.difficulty = 1.0  # the curriculum is done; hits come on with it
-        kb = KeepBest(2_000_000, POLICY)
+        kb = KeepBest(EVAL_EVERY, POLICY)
         kb.model, kb.num_timesteps, kb.next = model, 0, 0
         kb._on_step()  # baseline: the resumed network is saved first and must be beaten to be replaced
         callbacks = [kb, DelayRamp(steps)]
     else:
         model = new_model(env)
         env.s.lag_range = HEIGHT_LAG
-        warm_start(model, env)
+        env.difficulty = 0.5
+        if pid_copy:
+            model.policy.load_state_dict(PPO.load(pid_copy, device="cpu").policy.state_dict())
+        else:
+            warm_start(model, env)
         model.save(OUT / (POLICY.stem + "_pidcopy.zip"))
         env.anchor = mlp_weights(OUT / (POLICY.stem + "_pidcopy.zip"))
         for k in ("randomised drones", "+ hits"):  # the bar to beat
             r = run("pid", lag=HEIGHT_LAG, **SCENARIOS[k])
             print(f"PID, {k}: " + ", ".join(f"{a} {v:.2f}" for a, v in r.items()), flush=True)
-        kb = KeepBest(2_000_000, POLICY)
+        kb = KeepBest(EVAL_EVERY, POLICY)
         kb.model, kb.num_timesteps, kb.next = model, 0, 0
         kb._on_step()
         callbacks = [FromPid(steps), Curriculum(steps), DelayRamp(steps), kb]
@@ -647,9 +660,10 @@ if __name__ == "__main__":
     ap.add_argument("--steps", type=float, default=1.2e7)
     ap.add_argument("--policy", default=None)
     ap.add_argument("--resume", default=None, help="saved network to continue training")
+    ap.add_argument("--pid-copy", default=None, help="start from this PID copy instead of making a new one")
     a = ap.parse_args()
     if a.cmd == "train":
-        train(a.steps, a.resume)
+        train(a.steps, a.resume, a.pid_copy)
     elif a.cmd == "bc":
         bc()
     elif a.cmd == "export":
