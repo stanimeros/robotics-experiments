@@ -86,6 +86,12 @@ volatile float Clearance       = 0.0f;  // real distance to whatever is below (m
 #define CHECK_MIN_RANGE  150     // below this: ground effect, landing, touchdown
 #define CHECK_FOLLOW     15      // after a catch, follow the rest of the edge for up to ~0.5 s (v3 flight 4:
                                  // catching only part of each step left ~0.2 m per crossing, adding up to 0.5 m)
+// The barometer alone took real smooth sinks and climbs for steps (v10 flight 4 at 31.5 s: falling at 0.9 m/s, height
+// +0.26 m; flight 5 at 40.8 s: landing, +0.94 m, fell, 2 g cut; at 35.5 s: a climb, -0.35 m). So the accelerometer
+// must disagree too: the height it predicts over the window (speed at the start + the push since) is what the drone
+// really moved; a floor step moves the ToF without any push. Replayed on 25 flights: no catch while landing, the bed
+// crossings (v6 8, v7 1, v8 2) still caught.
+static float Imu_dv = 0.0f, Imu_dh = 0.0f, Imu_dt = 0.0f;  // since the last ToF sample: speed and height from the push
 static int16_t Surface_offset_mm = 0;
 static float Baro_smooth_mm      = 0.0f;  // barometer height, smoothed (only changes are used)
 volatile float Alt_velocity    = 0.0f;
@@ -310,6 +316,12 @@ float sensor_read(void) {
 
         // Get Altitude (30Hz)
         Az = az_filter.update(-Accel_z_d, sens_interval);
+        {
+            const float a = Az * 9.81f;  // m/s^2 up (Az: g, 0 hovering)
+            Imu_dh += Imu_dv * sens_interval + 0.5f * a * sens_interval * sens_interval;
+            Imu_dv += a * sens_interval;
+            Imu_dt += sens_interval;
+        }
 
         if (dcnt > interval) {
             if (ToF_bottom_data_ready_flag) {
@@ -362,6 +374,9 @@ float sensor_read(void) {
                 {
                     static int16_t tof[CHECK_WINDOW + 1];  // [0] newest
                     static float baro[CHECK_WINDOW + 1];
+                    static float vk[CHECK_WINDOW + 1], dv[CHECK_WINDOW + 1], dh[CHECK_WINDOW + 1], dts[CHECK_WINDOW + 1];
+                    const float imu_dv = Imu_dv, imu_dh = Imu_dh, imu_dt = Imu_dt;  // the interval ending now
+                    Imu_dv = Imu_dh = Imu_dt = 0.0f;
                     static uint8_t n           = 0;
                     static uint16_t airborne_n = 0;
                     static uint8_t follow      = 0;  // samples left following an edge
@@ -395,17 +410,31 @@ float sensor_read(void) {
                         for (int i = CHECK_WINDOW; i > 0; i--) {
                             tof[i]  = tof[i - 1];
                             baro[i] = baro[i - 1];
+                            vk[i]   = vk[i - 1];
+                            dv[i]   = dv[i - 1];
+                            dh[i]   = dh[i - 1];
+                            dts[i]  = dts[i - 1];
                         }
                         tof[0]  = Range;
                         baro[0] = Baro_smooth_mm;
+                        vk[0]   = Alt_velocity;
+                        dv[0] = imu_dv, dh[0] = imu_dh, dts[0] = imu_dt;
                         if (Range < CHECK_MIN_RANGE) n = 0;  // near the ground: start over
                         if (n < CHECK_WINDOW + 1) n++;
                         if (airborne_n > CHECK_SETTLE && n > CHECK_WINDOW) {
                             const float d_tof  = (float)(tof[0] - tof[CHECK_WINDOW]);
                             const float d_baro = baro[0] - baro[CHECK_WINDOW];
                             const float unconf = d_tof - d_baro;
+                            float v = vk[CHECK_WINDOW], d_imu = 0.0f;  // m, from the speed at the window's start
+                            for (int i = CHECK_WINDOW - 1; i >= 0; i--) {
+                                d_imu += v * dts[i] + dh[i];
+                                v += dv[i];
+                            }
+                            d_imu *= 1000.0f;
+                            const bool imu_disagrees =
+                                fabsf(d_tof - d_imu) > CHECK_UNCONF_MM && fabsf(d_imu) < 0.5f * fabsf(d_tof);
                             if (fabsf(d_tof) > CHECK_MIN_MM && fabsf(unconf) > CHECK_UNCONF_MM &&
-                                fabsf(d_baro) < 0.5f * fabsf(d_tof)) {
+                                fabsf(d_baro) < 0.5f * fabsf(d_tof) && imu_disagrees) {
                                 // From the start of the window: the whole edge so far, then follow the rest
                                 off_a             = Surface_offset_mm;
                                 Surface_offset_mm = constrain(off_a - (int)unconf, -1000, 1000);

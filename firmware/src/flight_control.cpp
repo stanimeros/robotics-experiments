@@ -1032,6 +1032,13 @@ void reset_attitude_pids(void) {
     r_pid.reset();
 }
 
+// The climb-speed loop too, as the landing uses it: v10 flight 4 held 0.3 m above the PID's target, the loop wound
+// to "down", and the landing started on the 85% thrust floor (motors 164 -> 138) and fell at 0.9 m/s. Cleared, it starts
+// on hover_duty(), which matched the real hover there (161 vs 161).
+void reset_climb_pid(void) {
+    z_dot_pid.reset();
+}
+
 void reset_angle_control(void) {
     Roll_rate_reference  = 0.0f;
     Pitch_rate_reference = 0.0f;
