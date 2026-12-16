@@ -1042,6 +1042,17 @@ void reset_rate_control(void) {
     Pitch_angle_offset = 0;
 }
 
+// The PID takes over from the pilot network to land (nn_pilot.cpp, stop()). It kept running without driving the motors,
+// so its integrals wound up all flight: in the sim a takeover after 30 s crashed 27 of 252 drones, 0 with this reset.
+// Not the height loops: clearing those too made it jump up ~0.35 m.
+void reset_attitude_pids(void) {
+    phi_pid.reset();
+    theta_pid.reset();
+    p_pid.reset();
+    q_pid.reset();
+    r_pid.reset();
+}
+
 void reset_angle_control(void) {
     Roll_rate_reference  = 0.0f;
     Pitch_rate_reference = 0.0f;

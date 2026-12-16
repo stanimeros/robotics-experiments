@@ -75,6 +75,7 @@ void set_duty_fl(float duty);
 void set_duty_rr(float duty);
 void set_duty_rl(float duty);
 float hover_duty(float voltage);  // hover thrust duty at this battery voltage
+void reset_attitude_pids(void);  // clears the roll/pitch/yaw PIDs (not height), for the takeover from the pilot network
 
 // グローバル変数
 extern volatile uint8_t Mode;

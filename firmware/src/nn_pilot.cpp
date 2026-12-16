@@ -84,6 +84,7 @@ static float tilt_now_deg(void) { return fmaxf(fabsf(Roll_angle), fabsf(Pitch_an
 // On trouble the PID takes over to land (it never takes over to keep flying)
 static void stop(char level, const char *why) {
     Nn_active = 0;
+    reset_attitude_pids();  // wound up while the network was flying
     link_log(level, "NN pilot stopped: %s (after %.1f s) -> PID landing", why, (millis() - Active_since) / 1000.0f);
     if (Mode == FLIGHT_MODE) mission_request("land");
 }
