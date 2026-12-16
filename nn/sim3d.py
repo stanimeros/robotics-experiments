@@ -50,6 +50,11 @@ HARD_LANDING, TIP_TILT = 2.0, np.radians(30)  # the real landing cuts the motors
 # takeoffs: the sim with the logged thrust leaves the floor 0.14-0.23 s before the ToF shows it). Each drone gets a
 # blind height (BLIND) below which its height reading stays at the resting value.
 BLIND = (0.03, 0.07)
+# Late height: on the real drone the height reading follows the accelerometer by ~0.3-0.4 s (v5 flights 14-15, where h5
+# swung 0.6 -> 1.17 m at full/zero thrust; this sim does the same with 0.2 s). lag_range = (lo, hi) seconds, drawn per
+# drone, set by whoever runs the sim (default none). The climb speed is late by 40-100% of it (the Kalman filter also
+# uses the accelerometer).
+MAX_LAG_S = 0.5
 
 
 def stick_tilt_ref(x):
@@ -79,6 +84,9 @@ class Sim3D(sim.Sim):
             self.on_ground = np.zeros(n, bool)
             self.blind = np.zeros(n)
             self.dbuf = np.zeros((n, MAX_DELAY_LOOPS + 1, 4))
+            self.lag, self.lag_v = np.zeros(n, int), np.zeros(n, int)
+            self.hbuf = np.zeros((int(MAX_LAG_S * LOOP_HZ) + 2, n, 2))  # ring of (height, climb speed) estimates
+            self.hpos, self.hfresh = 0, np.ones(n, bool)
         super().reset(m)
         k = m.sum()
         for a in ("roll pitch yaw p q r p_m q_m r_m roll_m pitch_m yaw_m stick_x stick_y stick_r u v off_r off_p".split()):
@@ -102,6 +110,11 @@ class Sim3D(sim.Sim):
         self.delay[m] = self.rng.integers(lo, hi + 1, k)
         if hi > 0:
             self.rot_tau[m] = self.rng.uniform(0.015, 0.05, k)
+        lo, hi = getattr(self, "lag_range", (0.0, 0.0))
+        lag = self.rng.uniform(lo, hi, k) * self.loop_hz if hi > 0 else np.zeros(k)
+        self.lag[m] = np.round(lag)
+        self.lag_v[m] = np.round(lag * (self.rng.uniform(0.4, 1.0, k) if hi > 0 else 1))
+        self.hfresh[m] = True
         d0 = hover_duty(self.v_oc[m])
         self.dbuf[m] = d0[:, None, None]
         self.u4[m] = (d0 * self.v_oc[m])[:, None]
@@ -135,6 +148,11 @@ class Sim3D(sim.Sim):
     def step4(self, duty4):
         """One control loop with the four commanded motor duties (n x 4, order FR, FL, RR, RL)."""
         h = 1 / self.loop_hz / SUB
+        if self.hfresh.any():  # new episode: the past is the start (after e2e_start moved it to the floor)
+            g = self.hfresh
+            self.hbuf[:, g, 0], self.hbuf[:, g, 1] = self.z_est[g], self.vz_est[g]
+            self.hfresh[:] = False
+        self.z_est = self.hbuf[self.hpos, :, 0].copy()  # the undelayed estimate, which the sensor model holds between readings
         v = self.vbat(duty4.mean(1))
         # one loop of delay, plus self.delay extra loops per drone
         self.dbuf = np.roll(self.dbuf, 1, axis=1)
@@ -195,6 +213,11 @@ class Sim3D(sim.Sim):
         self.pitch_m = self.pitch + self.off_p + self.rng.normal(0, np.radians(0.2), self.n) * k
         self.yaw_m = self.yaw
         self.vmeas = v + self.rng.normal(0, 0.01, self.n)
+        self.hpos = (self.hpos + 1) % len(self.hbuf)
+        self.hbuf[self.hpos, :, 0], self.hbuf[self.hpos, :, 1] = self.z_est, self.vz_est_n
+        i = np.arange(self.n)
+        self.z_est = self.hbuf[(self.hpos - self.lag) % len(self.hbuf), i, 0]
+        self.vz_est_n = self.hbuf[(self.hpos - self.lag_v) % len(self.hbuf), i, 1]
         crashed |= np.arccos(np.clip(np.cos(self.roll) * np.cos(self.pitch), -1, 1)) > TILT_CRASH
         return crashed
 

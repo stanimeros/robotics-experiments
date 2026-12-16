@@ -44,6 +44,9 @@ YAW_I_TAU = 1.0        # s, heading error integral
 # network's output one loop late. Real wobble under h4 (flights 8-9: 153-188 deg/s) matches this sim at 9-12 ms;
 # the real PID (14 deg/s) matches it at 0. Up to 5 loops (15 ms) covers it with margin.
 DELAY = (1, 5)
+HEIGHT_LAG = (0.05, 0.4)  # s, late height reading per drone (sim3d.MAX_LAG_S)
+THRUST_W = 0.3            # cost of thrust away from hover: smooth height, no full/zero swings (h5 on the real drone)
+GAMMA = 0.997             # ~2 s of look-ahead at 165 Hz; 0.99 (0.6 s) is too short with a height reading 0.3 s late
 
 # End to end (PILOT_E2E=1): every episode starts on the floor. Take-off and landing are inputs the network already
 # knows: take-off = up held (0.4 m/s) until a random height, landing = down held at the firmware's landing speed;
@@ -144,7 +147,7 @@ class Pilot:
         self.braking = ~pressing & (self.braking | released) & ~((np.abs(s.vz_est_n) < 0.05) | (self.brake_t > 400 / 330))
         self.was_press = pressing
         low = (s.z_est < 0.2) & (s.stick > -0.2)
-        following = pressing | self.braking | low
+        following = self.following = pressing | self.braking | low
         self.z_hold = np.where(following, s.z_est, self.z_hold)
         vz_cmd = np.where(low, np.maximum(s.vz_cmd, 0.15), s.vz_cmd)
         e = self.z_hold - s.z_est
@@ -211,6 +214,7 @@ class PilotEnv(VecEnv):
     def __init__(self, n=64, seed=0):
         self.s = S.Sim3D(n, seed, randomize=True, hits=False)
         self.s.delay_range = DELAY
+        self.s.lag_range = HEIGHT_LAG
         self.c = Pilot(n, PERIOD / S.LOOP_HZ)
         self.rng = np.random.default_rng(seed + 1)
         self.difficulty = 0.0
@@ -258,10 +262,10 @@ class PilotEnv(VecEnv):
         # crashing (round 1's mostly negative reward made an early crash the cheaper way out).
         cost = ((np.abs(er) + np.abs(ep)) / 0.1                  # tilt follows the stick (6 deg total ~ 1)
                 + np.minimum(yaw_err, 3)                         # turn rate / heading hold
-                + 1.5 * (np.abs(e) / 0.15 + np.abs(s.vz - vz_cmd) / 0.3)  # height
+                + 1.5 * (np.abs(np.where(c.following, 0.0, c.z_hold - s.z)) / 0.15 + np.abs(s.vz - vz_cmd) / 0.3)  # height
                 + WOBBLE_W * (np.abs(s.p) + np.abs(s.q)) / 1.75  # no wobble: 100 deg/s ~ 1 (round 2 rocked at 40-60 deg/s)
                 + 1.0 * da                                       # smooth motors
-                + 0.05 * (a ** 2).sum(1))
+                + 0.05 * (a ** 2).sum(1) + THRUST_W * a[:, 0] ** 2)
         rew = np.exp(-0.5 * cost) - 50 * crashed
         if E2E:
             rew = np.where(s.phase == LANDED, 1.0, rew) - 50 * crashed * (s.phase == LANDED)
@@ -310,6 +314,8 @@ class DelayRamp(BaseCallback):
     def _on_step(self):
         hi = DELAY[0] + (DELAY[1] - DELAY[0]) * min(1.0, self.num_timesteps / (0.5 * self.total))
         self.training_env.s.delay_range = (DELAY[0], int(round(hi)))
+        lo, top = HEIGHT_LAG
+        self.training_env.s.lag_range = (lo, lo + (top - lo) * min(1.0, self.num_timesteps / (0.5 * self.total)))
         return True
 
 
@@ -340,13 +346,13 @@ class KeepBest(BaseCallback):
         p = self.model.policy
         layers = [m for m in p.mlp_extractor.policy_net if hasattr(m, "weight")] + [p.action_net]
         w = [(l.weight.detach().cpu().numpy(), l.bias.detach().cpu().numpy()) for l in layers]
-        r = [run("nn", w=w, delay=DELAY, **SCENARIOS[k]) for k in ("+ weak motor / sag / calibration / air", "+ hits")]
+        r = [run("nn", w=w, delay=DELAY, lag=HEIGHT_LAG, **SCENARIOS[k]) for k in ("+ weak motor / sag / calibration / air", "+ hits")]
         crashes = sum(x["crashes"] for x in r)
         missed = sum(128 - x["crashes"] - x.get("landed", 128 - x["crashes"]) for x in r)  # e2e: up but never landed
-        score = crashes + 0.5 * missed + sum(x["tilt"] + x["height"] / 2 + x["wobble"] / 5 for x in r)  # lower is better
+        score = crashes + 0.5 * missed + sum(x["tilt"] + x["height"] / 2 + x["bob"] / 5 + x["wobble"] / 5 for x in r)  # lower is better
         best = self.best is None or score < self.best
         print(f"eval {self.num_timesteps / 1e6:.1f}M: crashes {crashes}/256, tilt {r[0]['tilt']:.2f}/{r[1]['tilt']:.2f} deg, "
-              f"height {r[0]['height']:.1f}/{r[1]['height']:.1f} cm, wobble {r[0]['wobble']:.0f}/{r[1]['wobble']:.0f} deg/s, "
+              f"height {r[0]['height']:.1f}/{r[1]['height']:.1f} cm, bob {r[0]['bob']:.0f}/{r[1]['bob']:.0f} cm/s, wobble {r[0]['wobble']:.0f}/{r[1]['wobble']:.0f} deg/s, "
               f"follow {100 * r[1]['follow']:.0f}%" + (f", landed {sum(x['landed'] for x in r)}/256 at {r[0]['touch']:.2f} m/s"
               if E2E else "") + f", score {score:.1f}{'  <- best, saved' if best else ''}", flush=True)
         if best:
@@ -396,7 +402,7 @@ def warm_start(model, env, seconds=60.0):
 def new_model(env):
     from stable_baselines3 import PPO
 
-    return PPO("MlpPolicy", env, n_steps=256, batch_size=8192, n_epochs=5, learning_rate=2e-4, gamma=0.99,
+    return PPO("MlpPolicy", env, n_steps=256, batch_size=8192, n_epochs=5, learning_rate=2e-4, gamma=GAMMA,
                 gae_lambda=0.95, clip_range=0.2, verbose=1,
                 policy_kwargs=dict(net_arch=dict(pi=[64, 64], vf=[128, 128]),
                                    log_std_init=float(__import__("os").environ.get("PILOT_LOGSTD", -1.5))))
@@ -419,7 +425,7 @@ def train(steps, resume=None):
     OUT.mkdir(exist_ok=True)
     env = PilotEnv(64)
     if resume:
-        model = PPO.load(resume, env=env, device="cpu", learning_rate=1e-4)
+        model = PPO.load(resume, env=env, device="cpu", learning_rate=1e-4, gamma=GAMMA)
         env.difficulty = 1.0  # the curriculum is done; hits come on with it
         kb = KeepBest(2_000_000, POLICY)
         kb.model, kb.num_timesteps, kb.next = model, 0, 0
@@ -457,11 +463,11 @@ SCENARIOS = {
 }
 
 
-def run(ctl, n=128, seed=7, randomize=True, d=0.0, hits=False, seconds=None, w=None, delay=(0, 0), e2e=None):
+def run(ctl, n=128, seed=7, randomize=True, d=0.0, hits=False, seconds=None, w=None, delay=(0, 0), e2e=None, lag=(0, 0)):
     e2e = E2E if e2e is None else e2e
     seconds = seconds or (E2E_S if e2e else EPISODE_S)
     s = S.Sim3D(n, seed, randomize=randomize, hits=hits)
-    s.delay_range = delay
+    s.delay_range, s.lag_range = delay, lag
     s.reset(np.ones(n, bool))
     m = np.ones(n, bool)
     apply_issues(s, m, d, np.random.default_rng(seed))
@@ -475,7 +481,7 @@ def run(ctl, n=128, seed=7, randomize=True, d=0.0, hits=False, seconds=None, w=N
     if ctl == "nn" and w is None:
         w = mlp_weights()
     crashed = np.zeros(n, bool)
-    tilt, head, hgt, refs, angs, wob = [], [], [], [], [], []
+    tilt, head, hgt, refs, angs, wob, bob = [], [], [], [], [], [], []
     target = None
     for k in range(int(seconds * S.LOOP_HZ)):
         s.pilot()
@@ -508,7 +514,9 @@ def run(ctl, n=128, seed=7, randomize=True, d=0.0, hits=False, seconds=None, w=N
             refs.append(np.where(np.r_[crashed, crashed], np.nan, np.r_[rr, pp]))
             angs.append(np.where(np.r_[crashed, crashed], np.nan, np.r_[s.roll, s.pitch]))
             head.append(np.where(crashed | (s.stick_r != 0), np.nan, np.degrees(np.abs(c._e[2]))))
-            hgt.append(np.where(crashed, np.nan, 100 * np.abs(c._e[3])))
+            hold = ~crashed & ~c.following
+            hgt.append(np.where(hold, 100 * np.abs(c.z_hold - s.z), np.nan))  # real height, not the late reading
+            bob.append(np.where(hold, 100 * s.vz, np.nan))
             # wobble: roll/pitch rotation while the sticks are centred (asked-for tilting is not wobble)
             still = (s.stick_x == 0) & (s.stick_y == 0) & (s.stick_r == 0)
             wob.append(np.where(crashed | ~still, np.nan, np.degrees(np.hypot(s.p, s.q))))
@@ -517,7 +525,7 @@ def run(ctl, n=128, seed=7, randomize=True, d=0.0, hits=False, seconds=None, w=N
     ok = np.isfinite(rf) & np.isfinite(an) & (np.abs(rf) > np.radians(2))  # while the stick asks for some tilt
     follow = np.sum(rf[ok] * an[ok]) / np.sum(rf[ok] ** 2)  # how much of the asked tilt it reaches
     wobble = np.nanmedian(np.sqrt(np.nanmean(np.square(np.array(wob)), axis=0)))  # typical drone's roll/pitch rate rms
-    out = dict(tilt=rms(tilt), heading=rms(head), height=rms(hgt), follow=follow, wobble=wobble,
+    out = dict(tilt=rms(tilt), heading=rms(head), height=rms(hgt), follow=follow, wobble=wobble, bob=rms(bob),
                crashes=int(crashed.sum()))
     if e2e:
         ok = (s.phase == LANDED) & ~crashed
