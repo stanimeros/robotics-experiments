@@ -3,14 +3,15 @@
 The drone side of the project: flight control (the PID chain, or the pilot network), the BLE link to
 the app, failsafes, and the black box flight recorder that everything in `../nn/` is calibrated on.
 
-**Hardware:** M5Stamp Fly v1.1 (ESP32-S3, IMU, barometer, ToF distance sensors facing down and forward, 300mAh LiPo; no optical flow, so no position hold). iPhone with the app in `app/`.
+**Hardware:** M5Stamp Fly v1.1 (ESP32-S3, IMU, barometer, ToF distance sensors facing down and forward, 300mAh LiPo; a PMW3901 floor sensor according to M5Stack's pin map, read and recorded from 0.9.9 but not steering yet, so no position hold). iPhone with the app in `app/`.
 
 ## What changed from the stock firmware
 Based on [m5stack/M5StampFly](https://github.com/m5stack/M5StampFly) (MIT, original authors Kouhei Ito and M5Stack).
 
 - `src/rc.cpp`: the ESP-NOW joystick link is replaced by BLE using the [RoboLink protocol](../docs/robolink-protocol.md).
 - `src/mission.cpp` (new): the hop mission and failsafes; sticks and the obstacle stop also work while landing.
-- `src/blackbox.cpp` (new): flight recorder (25 Hz, plus one 2 s fast tilt burst per flight), pulled over WiFi.
+- `src/flow.cpp` (new): the PMW3901 floor sensor: speed over the floor, shown and recorded, not steering yet.
+- `src/blackbox.cpp` (new): flight recorder (25 Hz, plus one 2 s fast tilt burst per flight), packed and written to flash during the flight (`src/bb_codec.hpp`), pulled over WiFi.
 - `src/sensor.cpp`: the attitude filter gets the real time step (it assumed 400 Hz, so every turn read 16% short).
 - `src/nn_pilot.cpp` (new): the pilot network. Flies when chosen in the app (PID at power-on), otherwise only recorded.
 - Flight behaviour (PID gains are the original ones): see [docs/tuned-pid.md](../docs/tuned-pid.md).
@@ -24,7 +25,7 @@ Based on [m5stack/M5StampFly](https://github.com/m5stack/M5StampFly) (MIT, origi
 | **Kill** (hold) | Motors off immediately |
 | **Drag pad** / **▲ ▼** while flying | Tilts up to 11.5° toward the drag; ▲ ▼ climb or sink at up to 0.4 m/s and hold where released (max 1.2 m). Flying onto a bed or table, the height is kept (steps over 25 cm). Release = level and hover (it will drift: no position hold). The first stick input turns the hop timer off |
 | No heartbeat from the app for 0.5 s (app closed, phone locked, out of range) | Auto landing |
-| Something within 0.25 m in front (front ToF, about 10 Hz in flight) | From 0.80 m in, forward counts less and less; at 0.25 m it is ignored and it also tilts back, harder the closer it gets (pulling back yourself is never reduced). Front only: sides and back are unprotected, thin things (cables, chair legs) may be missed |
+| Something within 0.25 m in front (front ToF, about 10 Hz in flight) | From 2 m in it brakes when it closes in too fast, also when only drifting. From 1.2 m in, forward counts less and less; at 0.35 m it is ignored and it tilts back, harder the closer it gets, to keep 0.25 m free (pulling back yourself is never reduced). Front only: sides and back are unprotected, thin things (cables, chair legs) may be missed |
 | Tilt over 60° | Motors off |
 | Above 1.5 m | Sinks gently back |
 | Battery low, height sensor silent, or barometer over 2.5 m | Auto landing |
@@ -37,7 +38,7 @@ Takeoff is refused unless the drone is parked, the app is connected, the battery
 - **Flash over WiFi (OTA):** put your WiFi name and password in `src/secrets.h` (gitignored, template in `src/secrets.example.h`) and flash once over USB. After that, with the drone on battery, parked, and the Mac on the same WiFi: `pio run -e ota -t upload`. The app shows "OTA ready at stampfly.local" when it joins the WiFi. macOS may ask to allow incoming connections for Python: allow it.
 - **Restore stock firmware:** see `../firmware-backups/README.md` (kept local).
 - **App:** `cd app && flutter run` on the iPhone. The scan list also has a **Simulated StampFly** for testing the UI without the drone.
-- **Logs for analysis:** the drone records each flight (black box, `src/blackbox.cpp`) and keeps about 10 in flash. With it parked and on WiFi, `python3 tools/pull_blackbox.py` on the Mac pulls them into `logs/blackbox/vN/` (one folder per record format) as CSV.
+- **Logs for analysis:** the drone records each flight (black box, `src/blackbox.cpp`) whole, and keeps the last ~20 minutes in flash. With it parked and on WiFi, `python3 tools/pull_blackbox.py` on the Mac pulls them into `logs/blackbox/vN/` (one folder per record format) as CSV.
 
 ## Safety
 - First tests: **props off**. Then props on, on a short cord tied under the body to something heavy.

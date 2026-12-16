@@ -12,6 +12,7 @@ extern bool Land_routine;         // last landing was routine (land command, hop
 #define CLEARANCE_MIN_M 0.25f  // and never closer than this unless the pilot holds down
 #define CLEARANCE_MAX_M 1.1f  // never further than this from whatever is below: the ToF's reliable range
 #define ALT_REF_CAP 1.2f  // highest the pilot can climb to (m above the takeoff floor, see sensor.cpp)
+bool mission_takeoff_pending(void);  // Hop pressed: calibrating, about to take off
 void mission_update(void);                        // call once per control loop, before the mode switch
 void mission_request(const char *id);             // "takeoff" | "land" | "kill" (thread-safe)
 void mission_set_param(const char *key, float v);  // "alt" | "hover" | "nn" (1 = network flies, 0 = PID)

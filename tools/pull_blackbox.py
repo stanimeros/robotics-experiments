@@ -2,7 +2,7 @@
 """Pull StampFly black box flights over WiFi into logs/blackbox/ and decode them to CSV.
 
 The drone must be on, parked, and on the same WiFi as the Mac (src/secrets.h). It keeps the last
-~10 flights in flash, so this works any time later, e.g. after flying outdoors without WiFi.
+~20 minutes of flights in flash, so this works any time later, e.g. after flying outdoors without WiFi.
 Files go to logs/blackbox/vN/flight-NNNN.*, one folder per record format (the drone restarts its flight
 numbers when the format changes). A flight already pulled (same bytes) is skipped; a different flight under a
 number already taken (e.g. after the drone's flash was wiped) is kept as flight-NNNN-b, -c, ... Never overwrites.
@@ -17,7 +17,8 @@ fast tilt burst (2 s at 200 Hz from the first roll/pitch/yaw stick move: rates, 
 Columns that need a word: baro_alt_m is the height change since the first sample from pressure alone; below_mm / front_mm
 are the raw ToF readings; nn_t, nn_r, nn_p, nn_y the pilot network's thrust and roll/pitch/yaw push (-1..1), nn_ok its boot
 self-test, nn_us its run time, nn_on whether it was flying; loop_max_us the slowest loop since the previous sample; vz the climb
-speed the PID uses. Reads the current format only (v8, fw 0.9.6+); older flights were decoded when they were pulled.
+speed the PID uses; flow_vx / flow_vy the speed over the floor (forward, right, m/s) from the floor sensor, flow_dx .. flow_pitch
+its raw counts and the turn over the same time (rad), flow_q the texture. Reads the current format only (v10, fw 0.9.10+); older flights were decoded when they were pulled.
 Format: firmware/src/blackbox.cpp.
 """
 import argparse
@@ -27,44 +28,84 @@ import pathlib
 import struct
 import sys
 import urllib.request
+import zlib
 
 OUT_DIR = pathlib.Path(__file__).resolve().parent.parent / "logs" / "blackbox"
-HEADER = struct.Struct("<IHHHHIIII16s20s")
-SAMPLE = struct.Struct("<IBBhhhhhhhhHBBBBbbbBBbhhhHhHHbbbbHHh")
+HEADER = struct.Struct("<IHHHHIIII16s16sI")
+DATA_AT = 256  # the packed samples start here
+SAMPLE = struct.Struct("<IBBhhhhhhhhHBBBBbbbbhhhHhHHbbbbHHhhhhhhhBB")
 FAST_HDR = struct.Struct("<HHIII")  # header spare bytes: fast burst sample size, nominal Hz, count, t0 ms, t1 ms (0 before fw 0.4.4)
 FAST = struct.Struct("<hhhhhBBBBbbbB")  # p q r (deg/s*10), roll pitch (deg*100), 4 motors, sticks x y r (*100), mode
 FAST_COLUMNS = ["t", "mode", "p", "q", "r", "roll", "pitch", "m_fr", "m_fl", "m_rr", "m_rl", "stick_x", "stick_y", "stick_r"]
 MAGIC = 0x42424653
+BLOCK, BLOCK_HDR, BLOCK_MAGIC = 1024, struct.Struct("<HHHHI"), 0xB10C
+WIDTHS = [struct.calcsize("<" + c) for c in SAMPLE.format[1:]]  # bytes of each field
 MODES = {0: "INIT", 1: "CAL", 2: "FLY", 3: "PARK", 4: "LOG", 5: "LAND", 6: "FLIP"}
 COLUMNS = ["t", "mode", "link", "undervolt", "roll", "pitch", "yaw", "p", "q", "r", "alt", "alt_ref", "vbat",
-           "m_fr", "m_fl", "m_rr", "m_rl", "stick_x", "stick_y", "stick_z", "front_cm", "below_cm", "stick_r",
+           "m_fr", "m_fl", "m_rr", "m_rl", "stick_x", "stick_y", "stick_z", "stick_r",
            "ax", "ay", "az", "baro_pa", "baro_c", "baro_alt_m", "below_mm", "front_mm", "nn_t", "nn_r", "nn_p", "nn_y",
-           "nn_ok", "nn_us", "loop_max_us", "nn_on", "vz"]
+           "nn_ok", "nn_us", "loop_max_us", "nn_on", "vz",
+           "flow_dx", "flow_dy", "flow_roll", "flow_pitch", "flow_vx", "flow_vy", "flow_q", "flow_n", "flow_good"]
+
+
+def unpack(data: bytes) -> tuple[list, int]:
+    """Samples from the packed blocks (firmware/src/bb_codec.hpp), and how many blocks were damaged."""
+    out, bad = [], 0
+    for at in range(0, len(data), BLOCK):
+        b = data[at:at + BLOCK]
+        magic, n, used, _, crc = BLOCK_HDR.unpack_from(b)
+        if magic != BLOCK_MAGIC or used > BLOCK or zlib.crc32(b[BLOCK_HDR.size:used]) != crc:
+            bad += 1
+            continue
+        pos = BLOCK_HDR.size + SAMPLE.size
+        cur = list(SAMPLE.unpack_from(b, BLOCK_HDR.size))
+        out.append(tuple(cur))
+        for _ in range(n - 1):
+            mask, nib = int.from_bytes(b[pos:pos + (len(WIDTHS) + 7) // 8], "little"), 2 * (pos + (len(WIDTHS) + 7) // 8)
+            cur[0] += 40
+            for k, w in enumerate(WIDTHS):
+                if not mask >> k & 1:
+                    continue
+                u = shift = 0
+                while True:
+                    g = b[nib // 2] >> (4 * (nib & 1)) & 15
+                    nib += 1
+                    u |= (g & 7) << shift
+                    shift += 3
+                    if g < 8:
+                        break
+                v = (cur[k] + (u >> 1 ^ -(u & 1))) & ((1 << 8 * w) - 1)
+                cur[k] = v - (1 << 8 * w) if SAMPLE.format[1 + k].islower() and v >> (8 * w - 1) else v
+            out.append(tuple(cur))
+            pos = (nib + 1) // 2
+    return out, bad
 
 
 def decode(raw: bytes, stem: pathlib.Path) -> str:
-    magic, version, sample_size, rate, flags, seq, n, ev_len, t0, fw, spare = HEADER.unpack_from(raw)
+    magic, version, sample_size, rate, flags, seq, n, ev_len, t0, fw, spare, data_len = HEADER.unpack_from(raw)
     fast_size, fast_rate, fast_n, fast_t0, fast_t1 = FAST_HDR.unpack_from(spare)
     fast_dt = (fast_t1 - fast_t0) / 1000 / (fast_n - 1) if fast_n > 1 else 0.0
-    if magic != MAGIC or sample_size != SAMPLE.size:
+    if magic != MAGIC or version != 10 or sample_size != SAMPLE.size:
         raise ValueError(f"{stem}: not a current black box record (version {version})")
+    samples, bad = unpack(raw[DATA_AT:DATA_AT + data_len])
     with stem.with_suffix(".csv").open("w", newline="") as f:
         w = csv.writer(f)
         w.writerow(COLUMNS)
         p0 = None
-        for i in range(n):
-            (t, mode, fl, roll, pitch, yaw, p, q, r, alt, ref, mv, fr, fl_, rr, rl, sx, sy, sz, front, below, sr,
-             ax, ay, az, baro, baro_c, below_mm, front_mm, *nn, nn_us, loop_us, vz) = SAMPLE.unpack_from(
-                raw, HEADER.size + i * SAMPLE.size)
+        for sample in samples:
+            (t, mode, fl, roll, pitch, yaw, p, q, r, alt, ref, mv, fr, fl_, rr, rl, sx, sy, sz, sr,
+             ax, ay, az, baro, baro_c, below_mm, front_mm, *nn, nn_us, loop_us, vz,
+             fdx, fdy, fr_, fp_, fvx, fvy, fq, fn) = sample
             pa = 80000 + baro / 2 if baro else None
             p0 = p0 or pa
             w.writerow([f"{(t - t0) / 1000:.2f}", MODES.get(mode, mode), fl & 1, (fl >> 1) & 1,
                         roll / 100, pitch / 100, yaw / 100, p / 10, q / 10, r / 10, alt / 1000, ref / 1000,
-                        mv / 1000, fr, fl_, rr, rl, sx / 100, sy / 100, sz / 100, front, below, sr / 100,
+                        mv / 1000, fr, fl_, rr, rl, sx / 100, sy / 100, sz / 100, sr / 100,
                         ax / 1000, ay / 1000, az / 1000, pa or "", baro_c / 100,
                         f"{44330 * (1 - (pa / p0) ** 0.1903):.3f}" if pa else "", below_mm, front_mm,
-                        *[x / 100 for x in nn], (fl >> 2) & 1, nn_us, loop_us, (fl >> 3) & 1, vz / 1000])
-    events = raw[HEADER.size + n * SAMPLE.size:][:ev_len].decode("utf-8", "replace")
+                        *[x / 100 for x in nn], (fl >> 2) & 1, nn_us, loop_us, (fl >> 3) & 1, vz / 1000,
+                        fdx, fdy, fr_ / 10000, fp_ / 10000, fvx / 1000, fvy / 1000, fq, fn & 127, fn >> 7])
+    events = raw[DATA_AT + data_len:][:ev_len].decode("utf-8", "replace")
     # Event lines carry the drone's millis(); make them relative to the first sample like the CSV
     lines = []
     for line in events.splitlines():
@@ -73,7 +114,7 @@ def decode(raw: bytes, stem: pathlib.Path) -> str:
     stem.with_name(stem.name + "-events.txt").write_text("\n".join(lines) + "\n")
     fast = ""
     if fast_n and fast_size == FAST.size:
-        base = HEADER.size + n * SAMPLE.size + ev_len
+        base = DATA_AT + data_len + ev_len
         with stem.with_name(stem.name + "-fast.csv").open("w", newline="") as f:
             w = csv.writer(f)
             w.writerow(FAST_COLUMNS)
@@ -82,7 +123,9 @@ def decode(raw: bytes, stem: pathlib.Path) -> str:
                 w.writerow([f"{(fast_t0 - t0) / 1000 + i * fast_dt:.4f}", MODES.get(mode, mode), p_ / 10, q_ / 10,
                             r_ / 10, roll / 100, pitch / 100, fr, fl_, rr, rl, sx / 100, sy / 100, sr / 100])
         fast = f", fast tilt burst {fast_n * fast_dt:.1f} s at {1 / fast_dt:.0f} Hz"
-    cut = " (start cut: longer than the RAM ring)" if flags & 1 else ""
+    cut = "".join(text for bit, text in ((1, ", a gap: flash was too slow"), (2, ", end missing: storage full"),
+                                         (4, ", power lost: no log lines")) if flags & bit)
+    cut += f", {bad} damaged blocks skipped" if bad else ""
     return f"flight {seq}: {n / rate:.0f} s at {rate} Hz, fw {fw.rstrip(b'\0').decode()}{cut}{fast}"
 
 

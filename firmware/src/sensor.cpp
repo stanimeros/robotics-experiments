@@ -23,6 +23,7 @@
  * SOFTWARE.
  */
 
+#include "flow.hpp"
 #include "sensor.hpp"
 #include "baro.hpp"
 #include "imu.hpp"
@@ -61,6 +62,7 @@ volatile int16_t Range         = 0;
 volatile int16_t RawRangeFront = 0;
 volatile int16_t RangeFront    = 0;
 volatile int16_t Front_mm      = 9999;
+volatile uint32_t Front_ms     = 0;
 volatile float Trim_roll = 0.0f, Trim_pitch = 0.0f;  // level trim in rad, set by mission.cpp calibration  // front distance for obstacle stop, 9999 = nothing seen
 volatile float Altitude        = 0.0f;
 volatile float Altitude2       = 0.0f;
@@ -168,6 +170,7 @@ void sensor_init() {
 
     tof_init();
     imu_init();
+    flow_init();
     Drone_ahrs.begin(400.0);
     ina3221.begin(&Wire1);
     ina3221.reset();
@@ -303,6 +306,8 @@ float sensor_read(void) {
         // USBSerial.printf("%6.3f %7.4f %6.3f %6.3f %6.3f %6.3f %6.3f %6.3f\n\r",
         //   Elapsed_time, Interval_time, acc_x, acc_y, acc_z, gyro_x, gyro_y, gyro_z);
 
+        flow_update(Roll_rate, Pitch_rate, sens_interval);
+
         // Get Altitude (30Hz)
         Az = az_filter.update(-Accel_z_d, sens_interval);
 
@@ -324,6 +329,7 @@ float sensor_read(void) {
                     front_cnt     = 0;
                     RawRangeFront = tof_front_get_range();
                     Front_mm      = RawRangeFront > 0 ? RawRangeFront : 9999;
+                    Front_ms      = millis();
                 }
                 // USBSerial.printf("%9.6f %d\n\r", Elapsed_time, RawRange);
                 if (RawRange > 20) {

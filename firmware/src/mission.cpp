@@ -10,6 +10,7 @@
 //   kill command or tilt > TILT_KILL_DEG     -> motors off immediately
 //   land command, link lost, hop finished,
 //   above CEILING_M, or battery low          -> automatic landing
+#include "flow.hpp"
 #include "mission.hpp"
 #include <Arduino.h>
 #include <math.h>
@@ -36,10 +37,16 @@
 #define TOUCHDOWN_M        0.12f  // pilot going down and this close to whatever is below -> land on it
 #define TOUCHDOWN_LOOPS    100    // for 0.25 s
 #define FRONT_STOP_MM      250   // kept free ahead, as CLEARANCE_MIN_M below
-#define FRONT_SLOW_MM      800   // from here in, the forward stick counts less and less: nothing left at FRONT_STOP_MM
+#define FRONT_AIM_M        0.35f // the brake aims here, so that 0.25 m stays free
+#define FRONT_SLOW_M       1.20f // from here in, the forward stick counts less and less: nothing left at FRONT_AIM_M
+#define BRAKE_FROM_M       2.0f  // nearer than this the closing speed is limited to BRAKE_SPEED x the way left to FRONT_AIM_M
+#define BRAKE_SPEED        0.5f  // m/s per m
+#define BRAKE_GAIN         0.6f  // Stick units back per m/s too fast
+#define BRAKE_MAX          0.32f // = the pilot's own full stick, about 11 deg
+#define FRONT_LATE_S       0.2f  // how old a front reading is when it is used
 #define FORWARD_STICK      0.32f // Stick units at full forward (rc.cpp, STICK_TILT_SCALE)
 #define FRONT_CLEAR_MM     350   // hysteresis: "clear" only beyond this
-#define BACKOFF_STICK      0.16f  // Stick units at 0.1 m, less further out (0 at FRONT_STOP_MM): 36 deg per unit, about 6 deg back
+#define BACKOFF_STICK      0.16f // Stick units back when 0.2 m inside FRONT_AIM_M, about 6 deg
 
 #define TRIM_SETTLE_LOOPS  200  // 0.5 s for the attitude estimate to settle after the gyro calibration
 #define TRIM_SAMPLE_LOOPS  400  // then average 1 s
@@ -179,6 +186,7 @@ static void start_flight(void) {
     Mode            = FLIGHT_MODE;
     Alt_ref         = P_alt;
     Flight_start_ms = millis();
+    flow_reset();
     link_log('I', "takeoff: hop to %.2f m, hover %.0f s", (float)P_alt, (float)P_hover);
 }
 
@@ -234,6 +242,8 @@ static void center_sticks(void) {
     Stick[THROTTLE] = 0;
     Stick[RUDDER]   = 0;
 }
+
+bool mission_takeoff_pending(void) { return Takeoff_pending; }
 
 void mission_update(void) {
     uint8_t req = __atomic_exchange_n(&Request, (uint8_t)REQ_NONE, __ATOMIC_SEQ_CST);
@@ -300,15 +310,28 @@ void mission_update(void) {
     static bool blocked = false;
     int16_t front       = Front_mm;
     bool near = (Mode == FLIGHT_MODE || Mode == AUTO_LANDING_MODE) && front < (blocked ? FRONT_CLEAR_MM : FRONT_STOP_MM);
-    if (Mode == FLIGHT_MODE || Mode == AUTO_LANDING_MODE) {
-        const float most = FORWARD_STICK * constrain((front - FRONT_STOP_MM) / (float)(FRONT_SLOW_MM - FRONT_STOP_MM), 0.0f, 1.0f);
-        if (STICK_PITCH_SIGN * Stick[ELEVATOR] > most) Stick[ELEVATOR] = STICK_PITCH_SIGN * most;
+    // Closing speed from the front readings (one every ~0.15 s). A jump of over 3 m/s is another object, not movement.
+    static uint32_t front_seen = 0;
+    static float front_prev = 9.999f, closing = 0.0f;
+    if (Front_ms != front_seen) {
+        const float f = front / 1000.0f, gap = (Front_ms - front_seen) / 1000.0f;
+        const float v = (f < 4.0f && front_prev < 4.0f && gap < 0.5f) ? (front_prev - f) / gap : 0.0f;
+        closing    = v < 3.0f ? 0.6f * constrain(v, 0.0f, 2.0f) + 0.4f * closing : 0.0f;
+        front_prev = f;
+        front_seen = Front_ms;
     }
-    if (near) {
-        // Back off, harder the closer it is, but never less than the pilot pulls back: until 0.9.6 a full pull-back was
-        // replaced by a fixed 3 deg, so the drone stayed against the wall (v8 flight 1)
-        const float push = BACKOFF_STICK * constrain((FRONT_STOP_MM - front) / (FRONT_STOP_MM - 100.0f), 0.0f, 1.0f);
-        if (-STICK_PITCH_SIGN * Stick[ELEVATOR] < push) Stick[ELEVATOR] = -STICK_PITCH_SIGN * push;
+    // Brake, whoever is causing the movement: 0.9.7 only weakened the forward stick, and drifted into the wall at 0.5 m/s
+    // with the sticks centred (v8 flight 3)
+    if ((Mode == FLIGHT_MODE || Mode == AUTO_LANDING_MODE) && millis() - Front_ms < 500) {
+        const float now  = front / 1000.0f - closing * FRONT_LATE_S;  // where the wall is by now
+        const float left = now - FRONT_AIM_M;
+        const float most = FORWARD_STICK * constrain(left / (FRONT_SLOW_M - FRONT_AIM_M), 0.0f, 1.0f);
+        float back = 0.0f;
+        if (front < BRAKE_FROM_M * 1000) back = BRAKE_GAIN * (closing - (left > 0 ? BRAKE_SPEED * left : 0.0f));
+        back = constrain(max(back, BACKOFF_STICK * constrain(-left / 0.2f, 0.0f, 1.0f)), 0.0f, BRAKE_MAX);
+        // Only ever less forward than the pilot asks: pulling back harder than this always counts
+        const float limit = back > 0 ? -back : most;
+        if (STICK_PITCH_SIGN * Stick[ELEVATOR] > limit) Stick[ELEVATOR] = STICK_PITCH_SIGN * limit;
     }
     if (near != blocked) {
         blocked = near;
@@ -331,9 +354,10 @@ void mission_update(void) {
 int mission_telemetry(char *buf, size_t len) {
     bool flying = (Mode == FLIGHT_MODE) || (Mode == AUTO_LANDING_MODE);
     float ft    = flying ? (millis() - Flight_start_ms) / 1000.0f : 0.0f;
-    int n = snprintf(buf, len, "mode=%s;alt=%.3f;ref=%.2f;bat=%.2f;roll=%.1f;pitch=%.1f;yaw=%.1f;front=%d;ft=%.1f;link=%d;nn=%d",
+    int n = snprintf(buf, len, "mode=%s;alt=%.3f;ref=%.2f;bat=%.2f;roll=%.1f;pitch=%.1f;yaw=%.1f;front=%d;ft=%.1f;link=%d;nn=%d;vx=%.2f;vy=%.2f;fq=%d",
                      Takeoff_pending ? "PREP" : mode_name(Mode), (float)Altitude2, flying ? (float)Alt_ref : (float)P_alt, (float)Voltage,
                      Roll_angle * (float)RAD_TO_DEG, Pitch_angle * (float)RAD_TO_DEG, Yaw_angle * (float)RAD_TO_DEG,
-                     (int)Front_mm, ft, (int)rc_isconnected(), (int)Nn_selected);
+                     (int)Front_mm, ft, (int)rc_isconnected(), (int)Nn_selected, (float)Flow_vx, (float)Flow_vy,
+                     Flow_ok ? (Flow_good ? Flow_quality : 0) : -1);
     return n < (int)len ? n : (int)len - 1;
 }
