@@ -58,6 +58,9 @@ abstract class RoboLinkDevice extends ChangeNotifier {
     }
   }
 
+  /// Set a parameter. The device confirms it in its telemetry or with an event.
+  Future<void> setParam(String key, Object value) => send('p:$key=$value');
+
   @protected
   void receiveTelemetry(Map<String, String> data) {
     telemetry = data;

@@ -12,5 +12,6 @@ void nn_pilot_update(void);  // call once per loop, after the PID chain has set 
 extern volatile float Nn_out[4];  // last outputs: thrust, roll, pitch, yaw push (-1..1)
 extern volatile uint16_t Nn_us;   // time of the last forward pass, microseconds
 extern volatile uint8_t Nn_ok;    // 1 = self-test passed
+extern volatile uint8_t Nn_selected;  // 1 = the network flies the next take-off, 0 = the PID (app switch, PID at power-on)
 extern volatile uint8_t Nn_active;  // 1 = the network is driving the motors (rate_control uses nn_pilot_duty)
 void nn_pilot_duty(float duty[4]);  // its motor duties FR, FL, RR, RL (before the duty filter and 0..0.95 clamp)

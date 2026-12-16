@@ -18,7 +18,7 @@ class SimulatedDrone extends RoboLinkDevice {
   final _rnd = math.Random();
   String _mode = 'CAL';
   double _alt = 0.02, _ref = 0.60, _bat = 4.10, _yaw = 0, _modeTime = 0, _flightTime = 0;
-  bool _manual = false, _blocked = false;
+  bool _manual = false, _blocked = false, _nn = false;
   double _pos = 0; // metres forward from takeoff
 
   double get _frontMm => (1.5 - _pos) * 1000;
@@ -102,12 +102,16 @@ class SimulatedDrone extends RoboLinkDevice {
       'front': airborne ? _frontMm.toStringAsFixed(0) : '9999',
       'ft': _flightTime.toStringAsFixed(1),
       'link': '1',
+      'nn': _nn ? '1' : '0',
     });
   }
 
   @override
   Future<void> send(String text) async {
     switch (text) {
+      case 'p:nn=0' || 'p:nn=1' when _mode == 'PARK':
+        _nn = text.endsWith('1');
+        _log('I', 'pilot: ${_nn ? 'network' : 'PID'}');
       case 'c:takeoff' when _mode == 'PARK':
         _log('I', 'calibrating before takeoff: keep it flat and still');
         _setMode('PREP');

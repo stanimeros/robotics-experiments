@@ -38,6 +38,7 @@ static uint8_t Last_mode = 0;
 volatile float Nn_out[4] = {0, 0, 0, 0};
 volatile uint16_t Nn_us  = 0;
 volatile uint8_t Nn_ok   = 0;
+volatile uint8_t Nn_selected = 0;
 volatile uint8_t Nn_active = 0;
 static bool Nn_used = false;  // it starts once per flight
 static uint32_t Active_since = 0, Sat_since = 0;
@@ -110,7 +111,7 @@ static void supervise(void) {
             stop('W', "an output pinned at its limit");
         return;
     }
-    if (NN_REAL_CONTROL && Nn_ok && !Nn_used && Mode == FLIGHT_MODE && tof_fresh(300)) {
+    if (NN_REAL_CONTROL && Nn_selected && Nn_ok && !Nn_used && Mode == FLIGHT_MODE && tof_fresh(300)) {
         Nn_active = 1;
         Nn_used   = true;
         Phase     = PH_TAKEOFF;
@@ -147,6 +148,7 @@ void nn_pilot_update(void) {
         last_us   = 0;
         Nn_active = 0;
         Nn_used   = false;
+        Phase     = PH_TAKEOFF;
         return;
     }
     supervise();

@@ -18,6 +18,7 @@
 #include "rc.hpp"
 #include "blackbox.hpp"
 #include "baro.hpp"
+#include "nn_pilot.hpp"
 
 #define REQ_NONE    0
 #define REQ_TAKEOFF 1
@@ -148,6 +149,16 @@ void mission_set_param(const char *key, float v) {
     } else if (strcmp(key, "hover") == 0) {
         P_hover = constrain(v, 1.0f, 15.0f);
         link_log('I', "hover set to %.0f s", (float)P_hover);
+    } else if (strcmp(key, "nn") == 0) {
+        // Who flies: only changes on the ground, so a flight never swaps pilots in the air
+        if (Mode != PARKING_MODE || Takeoff_pending)
+            link_log('W', "pilot not changed: only while parked");
+        else if (v >= 0.5f && !Nn_ok)
+            link_log('E', "pilot not changed: the network failed its self-test");
+        else {
+            Nn_selected = v >= 0.5f;
+            link_log('I', "pilot: %s", Nn_selected ? "network" : "PID");
+        }
     } else
         link_log('W', "unknown param '%s'", key);
 }
@@ -313,9 +324,9 @@ void mission_update(void) {
 int mission_telemetry(char *buf, size_t len) {
     bool flying = (Mode == FLIGHT_MODE) || (Mode == AUTO_LANDING_MODE);
     float ft    = flying ? (millis() - Flight_start_ms) / 1000.0f : 0.0f;
-    int n = snprintf(buf, len, "mode=%s;alt=%.3f;ref=%.2f;bat=%.2f;roll=%.1f;pitch=%.1f;yaw=%.1f;front=%d;ft=%.1f;link=%d",
+    int n = snprintf(buf, len, "mode=%s;alt=%.3f;ref=%.2f;bat=%.2f;roll=%.1f;pitch=%.1f;yaw=%.1f;front=%d;ft=%.1f;link=%d;nn=%d",
                      Takeoff_pending ? "PREP" : mode_name(Mode), (float)Altitude2, flying ? (float)Alt_ref : (float)P_alt, (float)Voltage,
                      Roll_angle * (float)RAD_TO_DEG, Pitch_angle * (float)RAD_TO_DEG, Yaw_angle * (float)RAD_TO_DEG,
-                     (int)Front_mm, ft, (int)rc_isconnected());
+                     (int)Front_mm, ft, (int)rc_isconnected(), (int)Nn_selected);
     return n < (int)len ? n : (int)len - 1;
 }

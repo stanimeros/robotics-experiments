@@ -143,6 +143,52 @@ class _GlowButtonState extends State<GlowButton> {
   }
 }
 
+/// PID | Network: who flies the next take-off. Shows what the drone reports, not what was tapped.
+class PilotSwitch extends StatelessWidget {
+  const PilotSwitch({super.key, required this.network, required this.onChanged});
+  final bool network;
+  final ValueChanged<bool>? onChanged; // null: locked (flying)
+
+  @override
+  Widget build(BuildContext context) {
+    Widget side(String label, bool value, Color color) {
+      final selected = network == value;
+      return Expanded(
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: onChanged == null || selected
+              ? null
+              : () {
+                  HapticFeedback.selectionClick();
+                  onChanged!(value);
+                },
+          child: Container(
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: selected ? color.withValues(alpha: 0.16) : null,
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Text(
+              label,
+              style: TextStyle(color: selected ? color : Hud.dim, fontSize: 14, fontWeight: FontWeight.w600),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Container(
+      height: 40,
+      decoration: BoxDecoration(
+        color: Hud.bgRaised,
+        border: Border.all(color: Hud.line),
+        borderRadius: BorderRadius.circular(13),
+      ),
+      child: Row(children: [side('PID', false, Hud.green), side('Network', true, Hud.violet)]),
+    );
+  }
+}
+
 /// Full-width button that fires only after being held for [hold]. A fill sweeps across while holding.
 class HoldButton extends StatefulWidget {
   const HoldButton({

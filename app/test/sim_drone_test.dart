@@ -18,9 +18,17 @@ void main() {
     await tester.pump(const Duration(seconds: 3));
     expect(sim.telemetry['mode'], 'PARK');
 
+    expect(sim.telemetry['nn'], '0'); // PID at power-on
+    await sim.setParam('nn', 1);
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(sim.telemetry['nn'], '1');
+
     await sim.control('takeoff');
     await tester.pump(const Duration(seconds: 1));
     expect(sim.telemetry['mode'], 'PREP'); // calibrates first
+    await sim.setParam('nn', 0); // locked once it is taking off
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(sim.telemetry['nn'], '1');
     await tester.pump(const Duration(seconds: 5));
     expect(sim.telemetry['mode'], 'FLY');
     expect(sim.num('alt')!, greaterThan(0.2));

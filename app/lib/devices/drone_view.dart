@@ -88,8 +88,16 @@ class _DroneViewState extends State<DroneView> {
         ],
       ),
     );
+    final nn = d.telemetry['nn']; // null: firmware before 0.9.2, no switch
     final buttons = Column(
       children: [
+        if (nn != null) ...[
+          PilotSwitch(
+            network: nn == '1',
+            onChanged: connected && mode == 'PARK' ? (on) => d.setParam('nn', on ? 1 : 0) : null,
+          ),
+          const SizedBox(height: 8),
+        ],
         Row(
           children: [
             Expanded(

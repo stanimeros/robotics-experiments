@@ -14,7 +14,7 @@ extern bool Land_routine;         // last landing was routine (land command, hop
 #define ALT_REF_CAP 1.2f  // highest the pilot can climb to (m above the takeoff floor, see sensor.cpp)
 void mission_update(void);                        // call once per control loop, before the mode switch
 void mission_request(const char *id);             // "takeoff" | "land" | "kill" (thread-safe)
-void mission_set_param(const char *key, float v);  // "alt" | "hover"
+void mission_set_param(const char *key, float v);  // "alt" | "hover" | "nn" (1 = network flies, 0 = PID)
 void mission_manual_input(void);                  // a non-zero stick arrived: no hop timer
 int mission_telemetry(char *buf, size_t len);     // one telemetry line, returns length
 
