@@ -152,9 +152,11 @@ PID_ERR = np.array([  # the PID's average error per stage (pid_errors()), nose: 
 WEIGHTS = np.array([  # climb height place slip tilt nose wobble motors
     [0.40, 0.00, 0.00, 0.25, 0.00, 0.10, 0.15, 0.10],   # take-off: rise at the wanted speed, straight up, calmly
     [0.10, 0.30, 0.25, 0.10, 0.00, 0.10, 0.10, 0.05],   # hold: stay at the height and on the spot
-    [0.25, 0.10, 0.00, 0.20, 0.25, 0.10, 0.05, 0.05],   # move: do what the buttons ask, then stop soon
+    [0.20, 0.05, 0.00, 0.30, 0.25, 0.10, 0.05, 0.05],   # move: do what the buttons ask, then stop soon (p12: 31 cm, PID 18)
     [0.30, 0.00, 0.00, 0.15, 0.00, 0.10, 0.10, 0.10]])  # landing: sink at the wanted speed, straight down; plus the touchdown:
-TOUCH_W, TOUCH_PID, LAND_STEPS = 0.25, 0.92, 1500        # speed onto the floor / the PID's, charged once for the whole landing
+# speed onto the floor / the PID's, squared (0.3 m/s costs little, a fall a lot), charged once for the whole landing. Linear, a
+# fall paid: it reached the floor and its points sooner
+TOUCH_W, TOUCH_PID, LAND_STEPS = 0.25, 0.92, 2700
 
 
 def stage_of(s, c):
@@ -402,7 +404,7 @@ class PilotEnv(VecEnv):
             rew = rew - ANCHOR_W * self.anchor_w * ((a - np.clip(nn_forward(self.anchor, self._obs), -1, 1)) ** 2).sum(1)
         # no points for being level and calm on the floor: some of p9's drones never took off
         rew = np.where((s.phase == TAKEOFF) & s.on_ground & (s.t > 0.5), np.minimum(rew, 0.0), rew)
-        rew = np.where(s.phase == LANDED, LANDED_R, rew) - CRASH * crashed - TOUCH_W * LAND_STEPS * touch / TOUCH_PID
+        rew = np.where(s.phase == LANDED, LANDED_R, rew) - CRASH * crashed - TOUCH_W * LAND_STEPS * (touch / TOUCH_PID) ** 2
         self.ep_ret += rew
         self.ep_len += 1
         self.down_t = np.where(s.phase == LANDED, self.down_t + DT, 0.0)
@@ -775,7 +777,7 @@ def run(ctl, n=128, seed=7, randomize=True, d=0.0, hits=False, seconds=22.0, w=N
     out["touch"] = float(np.nanmedian(-touch[ok])) if ok.any() else np.nan  # m/s onto the floor
     out["x"] = sum_x / np.maximum(cnt, 1)[:, None]
     out["J"] = (WEIGHTS * out["x"] / PID_ERR).sum(1)
-    out["J"][3] += TOUCH_W * out["touch"] / TOUCH_PID if ok.any() else np.nan
+    out["J"][3] += TOUCH_W * (out["touch"] / TOUCH_PID) ** 2 if ok.any() else np.nan
     out["step"] = float(np.nanmean(np.array(steps)))
     out["take_s"] = float(np.nanmean(np.where(crashed, np.nan, take_t)))
     out["dip"] = 100 * float(np.mean(dip[~crashed])) if (~crashed).any() else np.nan
