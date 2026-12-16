@@ -53,7 +53,7 @@ HEIGHT_LAG = (0.08, 0.25)  # s, late height reading per drone (sim3d.MAX_LAG_S).
 JERK_W = 2.0              # cost of thrust away from its own last 0.1 s: no sudden thrust. (p2 charged all thrust away from
                           # hover instead, so correcting the height cost more than leaving it: 15-25 cm vs the PID's 10)
 EVAL_EVERY = 2_000_000
-CRASH = 200.0             # more than any flight can lose by staying up
+CRASH = 800.0             # more than it can lose by staying up (~670 steps of look-ahead), so a crash is never the way out
 ANCHOR = (0.5, 0.05)      # cost of moving away from the PID copy it started from: start -> halfway through training
 GAMMA = 0.9985            # ~2 s of look-ahead
 GAE = 0.995               # credit reaches ~0.5 s back; at 0.1 s a thrust change was judged before the height moved
@@ -128,8 +128,12 @@ def truth(s, c):
 
 
 WOBBLE_W = 2.5            # wobble: 40 deg/s ~ 1. At 1 (100 deg/s ~ 1) the 15-20 deg/s it was left with cost next to nothing
-TILT_W = 2.0              # 3 deg off ~ 1. At 1 the tilt got worse than the PID's as soon as the pull to the PID faded (p7)
-YAW_W = 0.15              # share of the reward for the heading alone: inside the tilt score it got lost (4.8 deg off, PID 0.5)
+
+
+def score(x):
+    """Reward for being x off: 1 = perfect, 0 = off by 1, and always less the further off. Slower below -1 but never flat:
+    wherever it was flat the network gave up (height in p5b: climbed to 2.5 m; heading in p8: a few drones 100 deg off)."""
+    return np.maximum(np.where(x > 2, -1 - 0.3 * (x - 2), 1 - x), -5)
 
 
 def wrap(a):
@@ -203,7 +207,7 @@ class Pilot:
         self.brake_t = np.where(released, 0.0, self.brake_t + dt)
         self.braking = ~pressing & (self.braking | released) & ~((np.abs(s.vz_est_n) < 0.05) | (self.brake_t > 400 * DT))
         self.was_press = pressing
-        low = (s.z_est < 0.2) & (s.stick > -0.2)
+        low = (s.z_est < 0.25) & (s.stick > -0.2)
         following = self.following = pressing | self.braking | low
         self.z_hold = np.where(following, s.z_est, np.where(arrived, s.take_alt, self.z_hold))
         vz_cmd = np.where(low, np.maximum(s.vz_cmd, 0.15), s.vz_cmd)
@@ -330,27 +334,22 @@ class PilotEnv(VecEnv):
         obs = c.obs(s)
         er, ep, eh, e, vz_cmd = c._e
         turning = s.stick_r != 0
-        yaw_err = np.where(turning, np.abs(s.r - S.YAW_TURN_RATE * s.stick_r) / 1.0, np.abs(eh) / 0.05)
-        # Each term ~1 when clearly off. Reward = exp(-cost/2): always 0..1, so staying up always pays more than
-        # crashing (round 1's mostly negative reward made an early crash the cheaper way out).
-        cost = (TILT_W * (np.abs(er) + np.abs(ep)) / 0.1         # tilt follows the stick
-                + WOBBLE_W * (np.abs(s.p) + np.abs(s.q)) / 1.75
+        yaw_err = np.where(turning, np.abs(s.r - S.YAW_TURN_RATE * s.stick_r) / 1.0, np.abs(eh) / 0.1)
+        cost = (WOBBLE_W * (np.abs(s.p) + np.abs(s.q)) / 1.75  # each term ~1 when clearly off
                 + 1.0 * da                                       # smooth motors
                 + 0.05 * (a[:, 1:] ** 2).sum(1)
                 + JERK_W * (a[:, 0] - recent) ** 2
                 + WASTE_W * motor_waste(duty, s))
         if self.anchor is not None:
             cost = cost + self.anchor_w * ((a - np.clip(nn_forward(self.anchor, self._obs), -1, 1)) ** 2).sum(1)
-        # Height apart and in a straight line, so being further off always costs more: 1 = on target, -1 = 30 cm off or
-        # clearly the wrong speed, and on down from there. Real height, not the late reading; back to the target at up to 0.4 m/s, no rush.
+        # 1 = on target, -1 = 30 cm off or clearly the wrong speed. Real height, not the late reading; back to the target at
+        # up to 0.4 m/s, no rush.
         dz = np.where(c.following, 0.0, c.z_hold - s.z)
         v_want = np.where(c.following, vz_cmd, np.clip(dz, -0.4, 0.4))
         # After the button is released (braking) speed counts double: its sum is the distance the drone carries on. Landing too.
         height = 1 - np.abs(dz) / 0.15 - np.where(c.braking | (s.phase == LANDING), 1.0, 0.5) * np.abs(s.vz - v_want) / 0.3
-        # Below -1 it grows slower but never stops: cut off at -1, 2 m off cost no more than 30 cm, and p5b sometimes
-        # kept climbing to the ceiling with the target at 0.3 m.
-        height = np.maximum(np.where(height < -1, -1 + 0.3 * (height + 1), height), -5)
-        rew = (0.5 - YAW_W) * np.exp(-0.5 * cost) + YAW_W * np.exp(-yaw_err) + 0.5 * height
+        rew = (0.45 * score(1 - height) + 0.25 * score((np.abs(er) + np.abs(ep)) / 0.06) + 0.1 * score(yaw_err)
+               + 0.2 * score(0.5 * cost))
         rew = np.where(s.phase == LANDED, 1.0, rew) - CRASH * crashed - TOUCH_W * touch
         self.ep_ret += rew
         self.ep_len += 1
