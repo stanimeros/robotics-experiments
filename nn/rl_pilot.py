@@ -14,21 +14,25 @@ Training, in sim3d.py (calibrated on the black box), whole flights from the floo
   3. PPO in small steps, with a curriculum that ramps in the problems seen in the logs: weak motor, battery sag,
      level calibration error, stronger air, hits
 
-    .venv/bin/python rl_pilot.py train --policy out/NAME.zip [--steps 4e7]   # ends with the best network seen, not the last
+    .venv/bin/python rl_pilot.py train --policy out/NAME.zip [--steps 4e7] [--minutes 10]   # ends with the best network seen, not the last
     .venv/bin/python rl_pilot.py accept --policy out/NAME.zip    # pass / fail against the PID on flights it never saw
     .venv/bin/python rl_pilot.py export --policy out/NAME.zip    # -> ../firmware/src/nn_pilot_weights.h
 """
 import argparse
 import pathlib
+import time
+import types
 
 import numpy as np
 import torch
 from gymnasium import spaces
+from stable_baselines3 import PPO
 from stable_baselines3.common.callbacks import BaseCallback
 from stable_baselines3.common.policies import ActorCriticPolicy
 from stable_baselines3.common.torch_layers import MlpExtractor
 from stable_baselines3.common.vec_env import VecEnv
 
+import farm
 import sim
 import sim3d as S
 
@@ -56,6 +60,7 @@ ANGLE_KP, ALT_KP = 5.0, 0.38   # tilt error -> wanted rotation, height error -> 
 DELAY = (0, 1)
 HEIGHT_LAG = (0.0, 0.12)  # s, late height reading per drone (sim3d.MAX_LAG_S). Real take-offs (v10 flights 1-2: first peak
                           # 40-42 cm, lowest after it 32-39) match 0-0.04; at 0.16 the same hop peaks at 56. Until p10: 0.08-0.25
+DRONES, ROUND = 512, 256  # flown at once (farm.SHARD each), steps between updates: the same on every machine
 EVAL_EVERY = 1_000_000
 CRASH = 800.0             # more than it can lose by staying up (~670 steps of look-ahead), so a crash is never the way out
 ANCHOR = (0.5, 0.05)      # cost of moving away from the PID copy it started from: start -> halfway through training
@@ -487,22 +492,23 @@ class KeepBest(BaseCallback):
     """Every `every` steps: fly the hardest scenarios in the sim and save the network if it is the best so far.
     PPO can get worse with more training (h4L collapsed after 8M steps), so the end of a run is not the result."""
 
-    def __init__(self, every, path):
+    def __init__(self, every, path, farm_):
         super().__init__()
+        self.farm = farm_
         self.every, self.path, self.next, self.best = every, path, every, None
 
     def _on_step(self):
         if self.num_timesteps < self.next:
             return True
-        self.next += self.every
-        p = self.model.policy
-        layers = [m for m in p.mlp_extractor.policy_net if hasattr(m, "weight")] + [p.action_net]
-        w = [(l.weight.detach().cpu().numpy(), l.bias.detach().cpu().numpy()) for l in layers]
-        r = [run("nn", w=w, delay=DELAY, lag=HEIGHT_LAG, **SCENARIOS[k]) for k in ("+ weak motor / sag / calibration / air", "+ hits")]
+        while self.next <= self.num_timesteps:
+            self.next += self.every
+        w = policy_weights(self.model.policy)
+        hard = [SCENARIOS[k] for k in ("+ weak motor / sag / calibration / air", "+ hits")]
+        r = self.farm.runs([dict(ctl="nn", w=w, delay=DELAY, lag=HEIGHT_LAG, **k) for k in hard])
         crashes = sum(x["crashes"] for x in r)
         missed = sum(128 - x["crashes"] - x["landed"] for x in r)  # up but never landed
         if not hasattr(self, "pid"):
-            self.pid = [run("pid", lag=HEIGHT_LAG, **SCENARIOS[k]) for k in ("+ weak motor / sag / calibration / air", "+ hits")]
+            self.pid = self.farm.runs([dict(ctl="pid", lag=HEIGHT_LAG, **k) for k in hard])
         J, P = np.mean([x["J"] for x in r], 0), np.mean([x["J"] for x in self.pid], 0)
         rel = J / P  # per stage, 1 = as good as the PID on the same flights
         score = crashes + 0.5 * missed + 10 * float(np.mean(np.minimum(np.nan_to_num(rel, nan=3.0), 3.0)))  # lower is better
@@ -590,12 +596,106 @@ class PilotPolicy(ActorCriticPolicy):
         self.mlp_extractor = TwoViews(self.features_dim, self.net_arch, self.activation_fn, self.device)
 
 
-def new_model(env, hidden=64):
-    from stable_baselines3 import PPO
+class FarmEnv(VecEnv):
+    """Stands for the drones in the workers: holds the settings the callbacks change."""
 
-    return PPO(PilotPolicy, env, n_steps=1024, batch_size=8192, n_epochs=5, learning_rate=2e-4, gamma=GAMMA,
-               gae_lambda=GAE, clip_range=0.2, target_kl=TARGET_KL, verbose=1,
-               policy_kwargs=dict(net_arch=dict(pi=[hidden, hidden], vf=[256, 256])))
+    def __init__(self, farm_):
+        super().__init__(DRONES, spaces.Box(-5, 5, (N_OBS + N_PRIV,), np.float32), spaces.Box(-1, 1, (N_ACT,), np.float32))
+        self.farm, self.difficulty, self.anchor_w, self.anchor = farm_, 0.0, 0.0, None
+        self.s = types.SimpleNamespace(delay_range=DELAY, lag_range=HEIGHT_LAG)
+
+    def collect(self, w, std):
+        out = self.farm.collect(w=w, std=std, T=ROUND, difficulty=self.difficulty, anchor_w=self.anchor_w, anchor=self.anchor,
+                                delay_range=self.s.delay_range, lag_range=self.s.lag_range)
+        O, A, L, W, D = (np.concatenate([o[k] for o in out], 1) for k in range(5))
+        cut = [(t, i + q * farm.SHARD, x) for q, o in enumerate(out) for t, i, x in o[6]]
+        return O, A, L, W, D, np.concatenate([o[5] for o in out]), cut, [e for o in out for e in o[7]]
+
+    def reset(self):
+        return np.zeros((self.num_envs, *self.observation_space.shape), np.float32)  # the real ones start in the workers
+
+    def step_async(self, actions):
+        raise NotImplementedError("the workers fly whole rounds: collect()")
+
+    def step_wait(self):
+        raise NotImplementedError
+
+    close, get_attr, set_attr = PilotEnv.close, PilotEnv.get_attr, PilotEnv.set_attr
+    env_method, env_is_wrapped, seed = PilotEnv.env_method, PilotEnv.env_is_wrapped, PilotEnv.seed
+
+
+class FarmPPO(PPO):
+    """PPO whose rounds are flown by the workers, network included; here only the critic's values and the learning."""
+
+    def collect_rollouts(self, env, callback, buf, n_rollout_steps):
+        self.policy.set_training_mode(False)
+        callback.on_rollout_start()
+        w = [(W.astype(np.float32), b.astype(np.float32)) for W, b in policy_weights(self.policy)]
+        O, A, L, W, D, last, cut, eps = env.collect(w, self.policy.log_std.detach().exp().cpu().numpy())
+        with torch.no_grad():
+            value = lambda x: self.policy.predict_values(torch.as_tensor(x, device=self.device)).flatten().cpu().numpy()
+            V, v_last = value(O.reshape(-1, O.shape[2])).reshape(D.shape), value(last)
+            if cut:  # the flight was ended by the clock, not by a crash: what would have come still counts
+                v = value(np.stack([x for _, _, x in cut]))
+                W[[t for t, _, _ in cut], [i for _, i, _ in cut]] += self.gamma * v
+        buf.reset()
+        buf.observations[:], buf.actions[:], buf.log_probs[:], buf.rewards[:], buf.values[:] = O, A, L, W, V
+        buf.episode_starts[0], buf.episode_starts[1:] = self._last_episode_starts, D[:-1]
+        buf.pos, buf.full = buf.buffer_size, True
+        buf.compute_returns_and_advantage(torch.as_tensor(v_last), D[-1])
+        self._last_episode_starts = D[-1]
+        self.num_timesteps += D.size
+        self.ep_info_buffer.extend(eps)
+        callback.update_locals(locals())
+        go_on = callback.on_step()
+        callback.on_rollout_end()
+        return go_on
+
+    def train(self):
+        """SB3's PPO.train(), with the whole round on the learning device from the start: copying every batch cost more than
+        learning from it."""
+        self.policy.set_training_mode(True)
+        buf, p, dev = self.rollout_buffer, self.policy, self.device
+        X, A, L, G, Q = (torch.as_tensor(x.reshape(-1, *x.shape[2:]), dtype=torch.float32, device=dev)
+                         for x in (buf.observations, buf.actions, buf.log_probs, buf.advantages, buf.returns))
+        clip, n, log, kl, go_on = self.clip_range(self._current_progress_remaining), len(X), [], 0.0, True
+        for _ in range(self.n_epochs):
+            for idx in torch.randperm(n, device=dev).split(self.batch_size):
+                v, lp, ent = p.evaluate_actions(X[idx], A[idx])
+                adv, d = G[idx], lp - L[idx]
+                adv, ratio = (adv - adv.mean()) / (adv.std() + 1e-8), d.exp()
+                gain = torch.min(adv * ratio, adv * ratio.clamp(1 - clip, 1 + clip)).mean()
+                v_loss = ((Q[idx] - v.flatten()) ** 2).mean()
+                with torch.no_grad():
+                    stats = torch.stack([((ratio - 1) - d).mean(), v_loss, -gain, ((ratio - 1).abs() > clip).float().mean()])
+                kl, *_ = row = stats.tolist()
+                log.append(row)
+                if self.target_kl is not None and kl > 1.5 * self.target_kl:  # the pilot changed enough for this round
+                    go_on = False
+                    break
+                p.optimizer.zero_grad()
+                (-gain + self.ent_coef * -ent.mean() + self.vf_coef * v_loss).backward()
+                torch.nn.utils.clip_grad_norm_(p.parameters(), self.max_grad_norm)
+                p.optimizer.step()
+            if not go_on:
+                break
+        self._n_updates += self.n_epochs
+        for k, v in zip(("approx_kl", "value_loss", "policy_gradient_loss", "clip_fraction"), np.mean(log, 0)):
+            self.logger.record("train/" + k, float(v))
+        self.logger.record("train/batches", len(log))
+        self.logger.record("train/std", float(p.log_std.exp().mean()))
+        self.logger.record("train/explained_variance", float(1 - np.var(buf.returns - buf.values) / (np.var(buf.returns) + 1e-9)))
+
+
+def policy_weights(p):
+    layers = [m for m in p.mlp_extractor.policy_net if hasattr(m, "weight")] + [p.action_net]
+    return [(l.weight.detach().cpu().numpy(), l.bias.detach().cpu().numpy()) for l in layers]
+
+
+def new_model(env, hidden=64, device="cpu"):
+    return FarmPPO(PilotPolicy, env, n_steps=ROUND, batch_size=8192, n_epochs=5, learning_rate=2e-4, gamma=GAMMA,
+                   gae_lambda=GAE, clip_range=0.2, target_kl=TARGET_KL, verbose=1, device=device,
+                   policy_kwargs=dict(net_arch=dict(pi=[hidden, hidden], vf=[256, 256])))
 
 
 def set_exploration(model):
@@ -620,35 +720,50 @@ class FromPid(BaseCallback):
         return True
 
 
-def train(steps, path):
-    """Warm start + curriculum. `path` ends up as the best network seen by KeepBest, not the last one."""
+def train(steps, path, minutes=None):
+    """Warm start + curriculum. `path` ends up as the best network seen by KeepBest, not the last one. With `minutes` it stops
+    then, whatever the steps (the curriculum still follows the steps)."""
     OUT.mkdir(exist_ok=True)
-    env = PilotEnv(64)
-    model = new_model(env)
-    env.s.lag_range = HEIGHT_LAG
-    env.difficulty = 0.5
-    warm_start(model, env)
+    t0, f = time.time(), farm.Farm(DRONES)
+    env = FarmEnv(f)
+    device = farm.fastest_device(lambda: new_model(env).policy, N_OBS + N_PRIV, N_ACT, 8192)
+    print(f"{f.n} worker processes flying {DRONES} drones, learning on {device}", flush=True)
+    teacher = PilotEnv(256)
+    teacher.s.lag_range, teacher.difficulty = HEIGHT_LAG, 0.5
+    model = new_model(env)  # the copying uses small batches: fastest on the processor
+    warm_start(model, teacher, pid_examples(teacher, 50.0))
     copy = path.with_name(path.stem + "_pidcopy.zip")
     model.save(copy)
     env.anchor = mlp_weights(copy)
+    model = FarmPPO.load(copy, env=env, device=device)
     set_exploration(model)
-    for k in ("randomised drones", "+ hits"):  # the bar to beat
-        r = run("pid", lag=HEIGHT_LAG, **SCENARIOS[k])
+    names = ("randomised drones", "+ hits")  # the bar to beat
+    for k, r in zip(names, f.runs([dict(ctl="pid", lag=HEIGHT_LAG, **SCENARIOS[k]) for k in names])):
         print(f"PID, {k}: " + ", ".join(f"{a} {v:.2f}" for a, v in zip(STAGES, r["J"])) + " | "
               + ", ".join(f"{a} {v:.2f}" for a, v in r.items() if np.isscalar(v)), flush=True)
-    kb = KeepBest(EVAL_EVERY, path)
+    kb = KeepBest(EVAL_EVERY, path, f)
     kb.model, kb.num_timesteps, kb.next = model, 0, 0
     kb._on_step()  # the copy is the first "best"
-    model.learn(int(steps), callback=[FromPid(steps), Curriculum(steps), DelayRamp(steps), kb])
-    print("best saved as", path)
+    print(f"preparation took {time.time() - t0:.0f} s", flush=True)
+    t1 = time.time()
+    stop = [StopAt(t1 + 60 * minutes)] if minutes else []
+    model.learn(int(steps), callback=[FromPid(steps), Curriculum(steps), DelayRamp(steps), kb] + stop)
+    print(f"best saved as {path}; {model.num_timesteps / 1e6:.1f}M steps in {time.time() - t1:.0f} s, "
+          f"{model.num_timesteps / (time.time() - t1) / 1e3:.0f}k steps/s with the checks", flush=True)
+    f.close()
+
+
+class StopAt(BaseCallback):
+    def __init__(self, when):
+        super().__init__()
+        self.when = when
+
+    def _on_step(self):
+        return time.time() < self.when
 
 
 def mlp_weights(path):
-    from stable_baselines3 import PPO
-
-    p = PPO.load(path, device="cpu").policy
-    layers = [m for m in p.mlp_extractor.policy_net if hasattr(m, "weight")] + [p.action_net]
-    return [(l.weight.detach().numpy(), l.bias.detach().numpy()) for l in layers]
+    return policy_weights(PPO.load(path, device="cpu").policy)
 
 
 def nn_forward(w, x):
@@ -800,9 +915,14 @@ def accept(path, seeds=(101, 102, 103), n=128):
     to notice)."""
     small = dict(slide=2, drift=1, stop=2, step=1, over=1, dip=1, heading=0.5, touch=0.05, coast=1, tilt=0.2, height=0.5, wobble=2, calm=0.5, power=0.5)
     w, res = mlp_weights(path), {}
-    for ctl in ("pid", "nn"):
-        kw = dict(w=w, delay=DELAY) if ctl == "nn" else {}
-        rs = [run(ctl, n=n, seed=sd, lag=HEIGHT_LAG, **SCENARIOS[k], **kw) for sd in seeds for k in ("randomised drones", "+ hits")]
+    jobs = {ctl: [dict(ctl=ctl, n=n, seed=sd, lag=HEIGHT_LAG, **SCENARIOS[k], **kw) for sd in seeds for k in ("randomised drones", "+ hits")]
+            for ctl, kw in (("pid", {}), ("nn", dict(w=w, delay=DELAY)))}
+    # it trains on 18 s flights: 2 minutes must not bring out anything new
+    long = dict(ctl="nn", n=64, seed=201, w=w, delay=DELAY, lag=HEIGHT_LAG, seconds=130, land_at=120, **SCENARIOS["randomised drones"])
+    f = farm.Farm()
+    far, *done = f.runs([long] + jobs["pid"] + jobs["nn"])
+    f.close()
+    for ctl, rs in (("pid", done[:len(jobs["pid"])]), ("nn", done[len(jobs["pid"]):])):
         res[ctl] = {k: float(np.nanmean([r[k] for r in rs])) for k, _, _ in GOALS}
         res[ctl]["crashes"] = sum(r["crashes"] for r in rs)
         res[ctl]["J"] = np.mean([r["J"] for r in rs], 0)
@@ -824,8 +944,6 @@ def accept(path, seeds=(101, 102, 103), n=128):
             better.append(label)
             mark = "better"
         print(f"{label + ', ' + unit:30s}{p[k]:8.2f}{q[k]:9.2f}  {mark}")
-    # it trains on 18 s flights: 2 minutes must not bring out anything new
-    far = run("nn", n=64, seed=201, w=w, delay=DELAY, lag=HEIGHT_LAG, seconds=130, land_at=120, **SCENARIOS["randomised drones"])
     print(f"{'2-minute flights, of 64':30s}{'':8s}{far['landed']:9d}  landed, {far['crashes']} crashed, height error {far['height']:.1f} cm")
     ok = (far["landed"] == 64) and q["crashes"] <= p["crashes"] and q["down"] >= p["down"] and not worse and (rel <= 1.02).all() and rel.mean() <= 0.9
     print("PASS" if ok else "FAIL: do not put it on the drone")
@@ -856,9 +974,10 @@ if __name__ == "__main__":
     ap.add_argument("cmd", choices=["train", "accept", "export"])
     ap.add_argument("--policy", type=pathlib.Path, required=True)
     ap.add_argument("--steps", type=float, default=4e7)
+    ap.add_argument("--minutes", type=float, help="train: stop after this long")
     a = ap.parse_args()
     if a.cmd == "train":
-        train(a.steps, a.policy)
+        train(a.steps, a.policy, a.minutes)
     elif a.cmd == "accept":
         raise SystemExit(0 if accept(a.policy) else 1)
     else:
