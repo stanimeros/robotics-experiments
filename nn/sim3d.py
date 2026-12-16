@@ -257,6 +257,11 @@ class Sim3D(sim.Sim):
         crashed |= np.arccos(np.clip(np.cos(self.roll) * np.cos(self.pitch), -1, 1)) > TILT_CRASH
         return crashed
 
+    @property
+    def below(self):
+        """The bottom ToF's own distance (firmware: Clearance), without what is left of wrong steps in the height."""
+        return self.z_est - self.surf_err
+
     def _surfaces(self, dt):
         """Fly over edges: onto something, then off it again. Only in free flight (phase 1 of the end-to-end episodes)."""
         free = getattr(self, "phase", np.ones(self.n, int)) == 1
@@ -389,20 +394,20 @@ class FirmwareFlight(FirmwarePID3D):
         self.prev, self.was_landing = np.zeros(self.n), np.zeros(self.n, bool)
 
     def __call__(self, s, flying, landing):
-        hover, z = hover_duty(s.vmeas), s.z_est
+        hover, z, below = hover_duty(s.vmeas), s.z_est, s.below
         ramp = np.where(self.count < 1000, np.minimum(self.count / 1000, np.where(self.count < 500, hover_duty(3.8), hover)), hover)
-        floor = (self.count < 1000) & (z < 0.10)  # height loops held empty
+        floor = (self.count < 1000) & (below < 0.10)  # height loops held empty
         self.height.alt.reset(floor)
         self.height.zdot.reset(floor)
         self.count += 1
         # auto_landing(): hover thrust that fades while it sinks, faster near the floor
         fade = np.where(landing & ~self.was_landing, hover, self.t0)
         fade = np.where(self.prev >= z, fade * 0.9999, fade)
-        fade = np.where(z < 0.15, fade * 0.999, fade)
+        fade = np.where(below < 0.15, fade * 0.999, fade)
         self.t0 = np.where(landing, fade, ramp)
         self.prev, self.was_landing = z.copy(), landing
-        off = self.height.thrust_f < 0.1  # Motor_on_duty_threshold: nothing controls yet
+        off = self.t0 < 0.1  # Motor_on_duty_threshold, spin-up: nothing controls yet
         for c in (self.phi, self.theta, self.pp, self.qp, self.rp, self.height.alt, self.height.zdot):
-            c.reset(off & ~landing)
+            c.reset(off)
         stick = np.where(flying, s.stick, 0.0)
         return self.attitude(s, self.height(s, stick, s.vz_cmd, self.t0, landing))

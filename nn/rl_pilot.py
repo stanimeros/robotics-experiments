@@ -54,7 +54,7 @@ JERK_W = 2.0              # cost of thrust away from its own last 0.1 s: no sudd
                           # hover instead, so correcting the height cost more than leaving it: 15-25 cm vs the PID's 10)
 EVAL_EVERY = 2_000_000
 CRASH = 200.0             # more than any flight can lose by staying up
-ANCHOR = (0.5, 0.0)       # cost of moving away from the PID copy it started from: start -> halfway through training
+ANCHOR = (0.5, 0.05)      # cost of moving away from the PID copy it started from: start -> halfway through training
 GAMMA = 0.9985            # ~2 s of look-ahead
 GAE = 0.995               # credit reaches ~0.5 s back; at 0.1 s a thrust change was judged before the height moved
 REW_SCALE = 1 - GAMMA     # rewards reach PPO so that a whole future is worth ~1. Unscaled (~300) the critic explained 10% of
@@ -103,14 +103,14 @@ def e2e_sticks(s, cut=CUT_M):
     s.stick[up] = s.vz_cmd[up] = 0
     s.stick_left[up] = s.rng.uniform(0.5, 3.0, up.sum())
     ph[(ph == FLYING) & (s.t >= s.land_at)] = LANDING
-    ph[(ph == LANDING) & (s.z_est < cut)] = LANDED
+    ph[(ph == LANDING) & (s.below < cut)] = LANDED
     take, down = ph == TAKEOFF, (ph == LANDING) | (ph == LANDED)
     s.stick = np.where(take, 1.0, np.where(down, LAND_STICK, s.stick))
     for a in (s.stick_x, s.stick_y):
         a[take | (ph == LANDED)] = 0
     s.stick_r[take | down] = 0
     s.vz_cmd = np.where(take, np.clip(1.5 * (s.take_alt - s.z_est), *TAKE_V), s.vz_cmd)
-    s.vz_cmd = np.where(down, -np.clip(0.8 * s.z_est, *LAND_V), s.vz_cmd)
+    s.vz_cmd = np.where(down, -np.clip(0.8 * s.below, *LAND_V), s.vz_cmd)
 
 
 N_PRIV = 31
@@ -128,6 +128,7 @@ def truth(s, c):
 
 
 WOBBLE_W = 2.5            # wobble: 40 deg/s ~ 1. At 1 (100 deg/s ~ 1) the 15-20 deg/s it was left with cost next to nothing
+TILT_W = 2.0              # 3 deg off ~ 1. At 1 the tilt got worse than the PID's as soon as the pull to the PID faded (p7)
 YAW_W = 0.15              # share of the reward for the heading alone: inside the tilt score it got lost (4.8 deg off, PID 0.5)
 
 
@@ -329,10 +330,10 @@ class PilotEnv(VecEnv):
         obs = c.obs(s)
         er, ep, eh, e, vz_cmd = c._e
         turning = s.stick_r != 0
-        yaw_err = np.where(turning, np.abs(s.r - S.YAW_TURN_RATE * s.stick_r) / 1.0, np.abs(eh) / 0.1)
+        yaw_err = np.where(turning, np.abs(s.r - S.YAW_TURN_RATE * s.stick_r) / 1.0, np.abs(eh) / 0.05)
         # Each term ~1 when clearly off. Reward = exp(-cost/2): always 0..1, so staying up always pays more than
         # crashing (round 1's mostly negative reward made an early crash the cheaper way out).
-        cost = ((np.abs(er) + np.abs(ep)) / 0.1                  # tilt follows the stick (6 deg total ~ 1)
+        cost = (TILT_W * (np.abs(er) + np.abs(ep)) / 0.1         # tilt follows the stick
                 + WOBBLE_W * (np.abs(s.p) + np.abs(s.q)) / 1.75
                 + 1.0 * da                                       # smooth motors
                 + 0.05 * (a[:, 1:] ** 2).sum(1)
