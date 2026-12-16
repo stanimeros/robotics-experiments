@@ -169,8 +169,9 @@ class FirmwarePID:
 
     def __init__(self, n):
         self.n = n
-        self.alt = PID(n, 0.8, 10.0, 0.5, 0.125)
-        self.zdot = PID(n, 0.08, 3.0, 0.08, 0.125)
+        # the maker's gains, as the firmware since 0.9.2 (0.4-0.9.1 flew alt_kp 0.8, z_dot_ti 3.0)
+        self.alt = PID(n, 0.38, 10.0, 0.5, 0.125)
+        self.zdot = PID(n, 0.08, 0.95, 0.08, 0.125)
         self.thrust_f = np.zeros(n)
         self.duty_f = np.zeros(n)
         self.state = np.zeros(n, int)  # 0 hold, 1 pilot, 2 braking

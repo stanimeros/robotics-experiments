@@ -33,19 +33,21 @@ BC_POLICY = OUT / "pilot_bc.zip"
 PERIOD = int(__import__("os").environ.get("PILOT_PERIOD", 2))  # network runs every PERIOD-th loop (2: ~165 Hz at 330 Hz)
 EPISODE_S = 10.0
 LIM_T = 0.15           # thrust: +-15% of hover duty (the firmware's height clamp)
-LIM_RP = 0.20          # roll / pitch push: duty difference per motor
-LIM_Y = 0.15           # yaw push
-I_TAU = 2.0            # s, height integral
-TILT_I_TAU = 1.0       # s, tilt error integrals (off-centre weight, calibration error)
+LIM_RP = 0.30          # roll / pitch push: duty difference per motor (the real PID went over 0.20 in 0.5% of samples)
+LIM_Y = 0.25           # yaw push (over 0.15 in 2.9%)
 HIST = int(__import__("os").environ.get("PILOT_HIST", 1))  # how many of its own past outputs the network sees
-N_OBS, N_ACT = 18 + 4 * HIST, 4
-YAW_I_TAU = 1.0        # s, heading error integral
+THRUST_BINS, BIN_S = 4, 0.1  # its thrust over the last 0.4 s, in 0.1 s averages: the part a late height does not show yet
+N_OBS, N_ACT = 22 + THRUST_BINS + 4 * HIST, 4
+# Error memory as the PID's: plain integrals of the speed errors (they hold a steady correction), clipped here
+I_RP_MAX, I_YAW_MAX, I_VZ_MAX = 3.0, 1.0, 1.0
+ANGLE_KP, ALT_KP = 5.0, 0.38   # tilt error -> wanted rotation, height error -> wanted climb speed (flight_control.cpp)
 # Extra command-to-motor delay drawn per drone, in loops (sim3d.MAX_DELAY_LOOPS): 1 = the firmware applies the
 # network's output one loop late. Real wobble under h4 (flights 8-9: 153-188 deg/s) matches this sim at 9-12 ms;
 # the real PID (14 deg/s) matches it at 0. Up to 5 loops (15 ms) covers it with margin.
 DELAY = (1, 5)
 HEIGHT_LAG = (0.05, 0.4)  # s, late height reading per drone (sim3d.MAX_LAG_S)
 THRUST_W = 0.3            # cost of thrust away from hover: smooth height, no full/zero swings (h5 on the real drone)
+ANCHOR = (1.0, 0.1)       # cost of moving away from the PID copy it started from, start -> end of training
 GAMMA = 0.997             # ~2 s of look-ahead at 165 Hz; 0.99 (0.6 s) is too short with a height reading 0.3 s late
 
 # End to end (PILOT_E2E=1): every episode starts on the floor. Take-off and landing are inputs the network already
@@ -115,8 +117,14 @@ class Pilot:
         self.brake_t = np.zeros(n)
         self.a_hist = np.zeros((n, HIST, N_ACT))  # [:, 0] = last output
         self.duty = np.zeros((n, 4))
+        self.rate_prev, self.rate_d = np.zeros((n, 3)), np.zeros((n, 3))
+        self.bin_len = max(1, round(BIN_S / dt))
+        self.t_hist = np.zeros((THRUST_BINS * self.bin_len, n))  # ring of thrust outputs
+        self.t_pos = 0
 
     def reset(self, m, s):
+        self.rate_prev[m] = self.rate_d[m] = 0
+        self.t_hist[:, m] = 0
         self.z_hold[m] = s.z_est[m]
         self.yaw_hold[m] = s.yaw_m[m]
         for a in (self.integ, self.ir, self.ip, self.iy, self.brake_t):
@@ -134,12 +142,9 @@ class Pilot:
         dt = self.dt
         roll_ref, pitch_ref = self.targets(s)
         er, ep = roll_ref - s.roll_m, pitch_ref - s.pitch_m
-        self.ir += (np.clip(er, -0.2, 0.2) - self.ir) * dt / TILT_I_TAU
-        self.ip += (np.clip(ep, -0.2, 0.2) - self.ip) * dt / TILT_I_TAU
         turning = s.stick_r != 0
         self.yaw_hold = np.where(turning, s.yaw_m, self.yaw_hold)
         eh = wrap(self.yaw_hold - s.yaw_m)
-        self.iy = np.where(turning, 0.0, self.iy + (np.clip(eh, -0.2, 0.2) - self.iy) * dt / YAW_I_TAU)
         # height, like the firmware: the target follows the drone while the button is held and while braking after it
         pressing = np.abs(s.stick) >= 0.2
         released = self.was_press & ~pressing
@@ -151,16 +156,27 @@ class Pilot:
         self.z_hold = np.where(following, s.z_est, self.z_hold)
         vz_cmd = np.where(low, np.maximum(s.vz_cmd, 0.15), s.vz_cmd)
         e = self.z_hold - s.z_est
-        err = np.clip(e, -0.3, 0.3) + np.where(following, 0.5 * np.clip(vz_cmd - s.vz_est_n, -0.5, 0.5), 0.0)
-        self.integ += (err - self.integ) * dt / I_TAU
+        # error memory: what the PID's integrals hold; empty on the floor, as the firmware keeps them
+        fly = ~s.on_ground
+        r_ref = np.where(turning, S.YAW_TURN_RATE * s.stick_r, np.clip(S.YAW_HOLD_KP * eh, -S.YAW_HOLD_MAX, S.YAW_HOLD_MAX))
+        vz_ref = np.where(following, vz_cmd, ALT_KP * e)
+        self.ir = fly * np.clip(self.ir + (ANGLE_KP * er - s.p_m) * dt, -I_RP_MAX, I_RP_MAX)
+        self.ip = fly * np.clip(self.ip + (ANGLE_KP * ep - s.q_m) * dt, -I_RP_MAX, I_RP_MAX)
+        self.iy = fly * np.clip(self.iy + (r_ref - s.r_m) * dt, -I_YAW_MAX, I_YAW_MAX)
+        self.integ = fly * np.clip(self.integ + (vz_ref - s.vz_est_n) * dt, -I_VZ_MAX, I_VZ_MAX)
+        rate = np.stack([s.p_m, s.q_m, s.r_m], 1)
+        self.rate_d += ((rate - self.rate_prev) / dt - self.rate_d) * dt / (dt + 0.005)  # rotation acceleration (the PID's D)
+        self.rate_prev = rate
+        bins = np.roll(self.t_hist, -self.t_pos, 0).reshape(THRUST_BINS, self.bin_len, -1).mean(1).T  # oldest first
         self._e = (er, ep, eh, e, vz_cmd)
         return np.concatenate([np.stack([
             roll_ref / 0.2, pitch_ref / 0.2, np.clip(er / 0.2, -3, 3), np.clip(ep / 0.2, -3, 3),
             np.clip(s.p_m / 3, -3, 3), np.clip(s.q_m / 3, -3, 3), np.clip(s.r_m / 3, -3, 3),
             s.stick_r, np.clip(eh / 0.5, -3, 3),
             np.clip(e / 0.3, -3, 3), np.clip(s.vz_est_n / 0.5, -3, 3), vz_cmd / sim.PILOT_VZ,
-            following.astype(float), self.integ / 0.1, (s.vmeas - 3.8) / 0.3,
-            self.ir / 0.05, self.ip / 0.05, self.iy / 0.05], 1), self.a_hist.reshape(self.n, -1)], 1).astype(np.float32)
+            following.astype(float), self.integ / 0.3, (s.vmeas - 3.8) / 0.3,
+            self.ir, self.ip, self.iy / 0.3, np.clip((s.acc - 1) / 0.2, -3, 3)], 1),
+            np.clip(self.rate_d / 50, -3, 3), bins, self.a_hist.reshape(self.n, -1)], 1).astype(np.float32)
 
     @property
     def a_prev(self):
@@ -170,6 +186,8 @@ class Pilot:
     def a_prev(self, a):
         """Record a new output: the history shifts by one (the motors still carry the last few, ~30 ms of lag)."""
         self.a_hist = np.concatenate([np.asarray(a, dtype=float)[:, None], self.a_hist[:, :-1]], 1)
+        self.t_hist[self.t_pos] = np.asarray(a)[:, 0]
+        self.t_pos = (self.t_pos + 1) % len(self.t_hist)
 
     def to_duty(self, a, s):
         a = np.clip(a, -1, 1)
@@ -218,6 +236,7 @@ class PilotEnv(VecEnv):
         self.c = Pilot(n, PERIOD / S.LOOP_HZ)
         self.rng = np.random.default_rng(seed + 1)
         self.difficulty = 0.0
+        self.anchor_w, self.anchor = 0.0, None  # frozen weights of the PID copy (train())
         super().__init__(n, spaces.Box(-5, 5, (N_OBS,), np.float32), spaces.Box(-1, 1, (N_ACT,), np.float32))
         self.ep_ret = np.zeros(n)
         self.ep_len = np.zeros(n, int)
@@ -235,7 +254,8 @@ class PilotEnv(VecEnv):
 
     def reset(self):
         self._reset(np.ones(self.num_envs, bool))
-        return self.c.obs(self.s)
+        self._obs = self.c.obs(self.s)
+        return self._obs
 
     def step_async(self, actions):
         self._a = actions
@@ -266,6 +286,8 @@ class PilotEnv(VecEnv):
                 + WOBBLE_W * (np.abs(s.p) + np.abs(s.q)) / 1.75  # no wobble: 100 deg/s ~ 1 (round 2 rocked at 40-60 deg/s)
                 + 1.0 * da                                       # smooth motors
                 + 0.05 * (a ** 2).sum(1) + THRUST_W * a[:, 0] ** 2)
+        if self.anchor is not None:
+            cost = cost + self.anchor_w * ((a - np.clip(nn_forward(self.anchor, self._obs), -1, 1)) ** 2).sum(1)
         rew = np.exp(-0.5 * cost) - 50 * crashed
         if E2E:
             rew = np.where(s.phase == LANDED, 1.0, rew) - 50 * crashed * (s.phase == LANDED)
@@ -282,6 +304,7 @@ class PilotEnv(VecEnv):
             s.t[done] = 0
             self._reset(done)
             obs[done] = c.obs(s)[done]
+        self._obs = obs
         return obs, rew.astype(np.float32), done, infos
 
     def close(self):
@@ -361,36 +384,59 @@ class KeepBest(BaseCallback):
         return True
 
 
-def warm_start(model, env, seconds=60.0):
-    """Behaviour cloning: the network's mean action learns to copy the simulated firmware PID."""
+def pid_examples(env, seconds=240.0):
+    """Behaviour cloning: the network's mean action learns to copy the simulated firmware PID. The PID flies while random
+    pushes are added to its outputs (a different strength per drone), so the copy also sees how it corrects errors, and
+    cannot just repeat its own last output."""
     s, c, n = env.s, env.c, env.num_envs
     pid = S.FirmwarePID3D(n)
     m = np.ones(n, bool)
+    s.delay_range = (0, 1)  # the real PID behaves like the sim without extra delay
     env.reset()
     pid.reset(m, s)
     X, Y = [], []
+    push, size, rng = np.zeros((n, N_ACT)), np.linspace(0, 1, n)[:, None] * np.array([0.5, 0.35, 0.35, 0.35]), np.random.default_rng(5)
     for k in range(int(seconds * S.LOOP_HZ / PERIOD)):
+        push += -push * 0.15 + size * np.sqrt(0.28) * rng.normal(0, 1, push.shape)  # ~40 ms long
         x = c.obs(s)
         y = None
         for _ in range(PERIOD):
             s.pilot()
+            if E2E:
+                e2e_sticks(s)
+                g = s.on_ground  # the firmware keeps the PID empty on the floor
+                if g.any():
+                    pid.reset(g, s)
             d = pid(s)
             if y is None:
                 y = Pilot.from_duty(d, s)  # the PID's answer right after this observation
+            d = np.clip(d + mixer(sim.hover_duty(s.vmeas) * LIM_T * push[:, 0], LIM_RP * push[:, 1], LIM_RP * push[:, 2],
+                                  LIM_Y * push[:, 3]), 0, 0.95)
+            if E2E:
+                d = np.where((s.phase == LANDED)[:, None], 0.0, d)
             dead = s.step4(d)
-        X.append(x)
-        Y.append(y)
-        c.a_prev = y
-        if dead.any() or s.t[0] >= EPISODE_S:
-            s.t[:] = 0
-            env._reset(m)
-            pid.reset(m, s)
-    X, Y = torch.as_tensor(np.concatenate(X)), torch.as_tensor(np.concatenate(Y), dtype=torch.float32)
+        use = s.phase != LANDED if E2E else m
+        X.append(x[use])
+        Y.append(y[use])
+        c.a_prev = np.clip(y + push, -1, 1)
+        done = dead | (s.t >= (E2E_S if E2E else EPISODE_S))
+        if done.any():  # only the finished ones
+            s.t[done] = 0
+            env._reset(done)
+            pid.reset(done, s)
+    return torch.as_tensor(np.concatenate(X)), torch.as_tensor(np.concatenate(Y), dtype=torch.float32)
+
+
+def warm_start(model, env, data=None):
+    """The network becomes a copy of the simulated PID (pid_examples)."""
+    X, Y = data or pid_examples(env)
     p = model.policy
     params = list(p.mlp_extractor.policy_net.parameters()) + list(p.action_net.parameters())
     opt = torch.optim.Adam(params, lr=1e-3)
-    for i in range(4000):
-        b = torch.randint(0, len(X), (1024,))
+    for i in range(15000):
+        for g in opt.param_groups:
+            g["lr"] = 1e-3 * (1 - i / 15000) + 1e-5
+        b = torch.randint(0, len(X), (2048,))
         mean = p.action_net(p.mlp_extractor.forward_actor(p.extract_features(X[b], p.pi_features_extractor)))
         loss = ((mean - Y[b]) ** 2).mean()
         opt.zero_grad()
@@ -399,12 +445,12 @@ def warm_start(model, env, seconds=60.0):
     print(f"warm start: copied the simulated PID on {len(X)} samples, error {loss.item():.4f}")
 
 
-def new_model(env):
+def new_model(env, hidden=64):
     from stable_baselines3 import PPO
 
     return PPO("MlpPolicy", env, n_steps=256, batch_size=8192, n_epochs=5, learning_rate=2e-4, gamma=GAMMA,
                 gae_lambda=0.95, clip_range=0.2, verbose=1,
-                policy_kwargs=dict(net_arch=dict(pi=[64, 64], vf=[128, 128]),
+                policy_kwargs=dict(net_arch=dict(pi=[hidden, hidden], vf=[128, 128]),
                                    log_std_init=float(__import__("os").environ.get("PILOT_LOGSTD", -1.5))))
 
 
@@ -415,6 +461,23 @@ def bc():
     warm_start(model, env)
     model.save(BC_POLICY)
     print("saved", BC_POLICY)
+
+
+class FromPid(BaseCallback):
+    """The PID copy stays as it is while the critic learns to judge it (first 1M steps: an untrained critic would push
+    it in random directions); then it improves, held near the PID copy by a cost that fades out (ANCHOR)."""
+
+    def __init__(self, total, critic_steps=1_000_000):
+        super().__init__()
+        self.total, self.critic_steps = total, critic_steps
+
+    def _on_step(self):
+        f = min(1.0, self.num_timesteps / (0.7 * self.total))
+        self.training_env.anchor_w = ANCHOR[0] + (ANCHOR[1] - ANCHOR[0]) * f
+        learn, p = self.num_timesteps >= self.critic_steps, self.model.policy
+        for q in [*p.mlp_extractor.policy_net.parameters(), *p.action_net.parameters(), p.log_std]:
+            q.requires_grad_(learn)
+        return True
 
 
 def train(steps, resume=None):
@@ -433,8 +496,17 @@ def train(steps, resume=None):
         callbacks = [kb, DelayRamp(steps)]
     else:
         model = new_model(env)
+        env.s.lag_range = HEIGHT_LAG
         warm_start(model, env)
-        callbacks = [Curriculum(steps), DelayRamp(steps), KeepBest(2_000_000, POLICY)]
+        model.save(OUT / (POLICY.stem + "_pidcopy.zip"))
+        env.anchor = mlp_weights(OUT / (POLICY.stem + "_pidcopy.zip"))
+        for k in ("randomised drones", "+ hits"):  # the bar to beat
+            r = run("pid", lag=HEIGHT_LAG, **SCENARIOS[k])
+            print(f"PID, {k}: " + ", ".join(f"{a} {v:.2f}" for a, v in r.items()), flush=True)
+        kb = KeepBest(2_000_000, POLICY)
+        kb.model, kb.num_timesteps, kb.next = model, 0, 0
+        kb._on_step()
+        callbacks = [FromPid(steps), Curriculum(steps), DelayRamp(steps), kb]
     model.learn(int(steps), callback=callbacks)
     print("best saved as", POLICY)
 

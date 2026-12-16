@@ -55,6 +55,7 @@ BLIND = (0.03, 0.07)
 # drone, set by whoever runs the sim (default none). The climb speed is late by 40-100% of it (the Kalman filter also
 # uses the accelerometer).
 MAX_LAG_S = 0.5
+ACC_NOISE = 0.3  # g per physics step, ~0.05 g after the 30 ms filter (propeller vibration)
 
 
 def stick_tilt_ref(x):
@@ -87,6 +88,7 @@ class Sim3D(sim.Sim):
             self.lag, self.lag_v = np.zeros(n, int), np.zeros(n, int)
             self.hbuf = np.zeros((int(MAX_LAG_S * LOOP_HZ) + 2, n, 2))  # ring of (height, climb speed) estimates
             self.hpos, self.hfresh = 0, np.ones(n, bool)
+            self.acc, self.acc_bias = np.ones(n), np.zeros(n)
         super().reset(m)
         k = m.sum()
         for a in ("roll pitch yaw p q r p_m q_m r_m roll_m pitch_m yaw_m stick_x stick_y stick_r u v off_r off_p".split()):
@@ -115,6 +117,8 @@ class Sim3D(sim.Sim):
         self.lag[m] = np.round(lag)
         self.lag_v[m] = np.round(lag * (self.rng.uniform(0.4, 1.0, k) if hi > 0 else 1))
         self.hfresh[m] = True
+        self.acc[m] = 1.0
+        self.acc_bias[m] = self._u(-0.05, 0.05, m, 0.0)
         d0 = hover_duty(self.v_oc[m])
         self.dbuf[m] = d0[:, None, None]
         self.u4[m] = (d0 * self.v_oc[m])[:, None]
@@ -202,6 +206,9 @@ class Sim3D(sim.Sim):
             thrust = f.sum(1)
             self.ue = thrust ** (1 / self.ex) * hover_duty(v) * v * self.u_h  # so sim.Sim sees this thrust
             crashed |= self._z_step(h, v)
+            # vertical accelerometer (g): the push the drone feels, 30 ms filter; on the floor it reads 1
+            feel = np.where(self.on_ground, 1.0, thrust) + self.acc_bias
+            self.acc += (feel + self.rng.normal(0, ACC_NOISE, self.n) * self.noise_k - self.acc) * h / 0.03
         # sensors
         k = self.noise_k
         a = 1 / self.loop_hz / 0.003
