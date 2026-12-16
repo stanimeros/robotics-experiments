@@ -1,6 +1,6 @@
 // Black box flight recorder.
 //
-// The 400 Hz loop records a 48-byte sample at 25 Hz into a RAM ring, always. Log lines go to a
+// The 400 Hz loop records a 64-byte sample at 25 Hz into a RAM ring, always. Log lines go to a
 // second ring. Each flight (from 5 s before takeoff to 2 s after it ends) is saved to the flash
 // "spiffs" partition, which this firmware does not use otherwise. Saving happens only on the
 // ground: writing flash stalls both CPU cores, which the flight loop must never see. Takeoff is
@@ -23,6 +23,7 @@
 #include "sensor.hpp"
 #include "baro.hpp"
 #include "nn_pilot.hpp"
+#include "height_est.hpp"
 
 #define SAMPLE_DIVIDER 16     // 400 Hz / 16 = 25 Hz: about 60 s fits in RAM (longer flights keep the last 60 s)
 #define SAMPLE_HZ      (400 / SAMPLE_DIVIDER)
@@ -33,8 +34,9 @@
 #define HEAP_RESERVE   (80 * 1024)  // left for WiFi and BLE
 #define SECTOR         4096
 #define BB_MAGIC       0x42424653u  // "SFBB"
-#define BB_VERSION     5  // 2: + below_cm, sr (34 bytes). 3: + accel, barometer, raw ToF mm (48). 4: + height NN (52).
+#define BB_VERSION     6  // 2: + below_cm, sr (34 bytes). 3: + accel, barometer, raw ToF mm (48). 4: + height NN (52).
                           // 5: pilot network (4 outputs) + slowest loop (56)
+                          // 6: the second height estimate, the flying climb speed, mean upward push (64)
 
 // Keep in sync with tools/pull_blackbox.py
 struct __attribute__((packed)) Sample {
@@ -57,8 +59,11 @@ struct __attribute__((packed)) Sample {
     int8_t nn[4];                   // pilot network (shadow) outputs * 100: thrust, roll, pitch, yaw push
     uint16_t nn_us;                 // its forward pass time, microseconds
     uint16_t loop_max_us;           // slowest loop body since the previous sample (> 2500: a lost timer tick)
+    int16_t est_mm, est_mm_s;       // second height estimate and climb speed (height_est.cpp, not flown on)
+    int16_t vz_mm_s;                // climb speed the PID uses (Alt_velocity)
+    int16_t push_mg;                // mean upward push since the previous sample, g * 1000
 };
-static_assert(sizeof(Sample) == 56, "sample must stay 56 bytes");
+static_assert(sizeof(Sample) == 64, "sample must stay 64 bytes");
 
 struct __attribute__((packed)) Header {
     uint32_t magic;
@@ -192,6 +197,10 @@ void blackbox_sample(void) {
     s.nn_us       = Nn_us;
     s.loop_max_us = Loop_max_us;
     Loop_max_us   = 0;
+    s.est_mm   = clamp16(Est_height * 1000.0f);
+    s.est_mm_s = clamp16(Est_climb * 1000.0f);
+    s.vz_mm_s  = clamp16(Alt_velocity * 1000.0f);
+    s.push_mg  = clamp16(height_est_push_g() * 1000.0f);
     Head = Head + 1;
 }
 
@@ -420,7 +429,7 @@ void blackbox_init(void) {
         if (Fast_buf) bytes -= fast_bytes;
     }
     Ring_cap     = bytes / sizeof(Sample);
-    Ring         = Ring_cap >= SAMPLE_HZ * 30 ? (Sample *)heap_caps_malloc(Ring_cap * sizeof(Sample), MALLOC_CAP_8BIT)
+    Ring         = Ring_cap >= SAMPLE_HZ * 20 ? (Sample *)heap_caps_malloc(Ring_cap * sizeof(Sample), MALLOC_CAP_8BIT)
                                               : nullptr;
     if (!Ring) {
         link_log('E', "black box: not enough RAM (%u bytes free), recorder off", (unsigned)avail);

@@ -19,7 +19,8 @@ first sample, from pressure alone), raw bottom/front ToF in mm.
 v5: the pilot network in shadow mode: nn_t, nn_r, nn_p, nn_y (its thrust and roll/pitch/yaw push, -1..1), nn_ok
 (boot self-test), nn_us (forward pass time), and loop_max_us (slowest loop since the previous sample; > 2500 = a lost
 timer tick). v4 had the (removed) height network: its nn_a is shown as nn_t.
-nn_ok (its boot self-test), nn_us (forward pass time).
+v6: est_alt, est_vz (the second height estimate, firmware/src/height_est.cpp, not flown on), vz (the climb speed the PID
+uses) and push_g (mean upward push since the previous sample, 1 = hover).
 Format: firmware/src/blackbox.cpp.
 """
 import argparse
@@ -36,7 +37,8 @@ SAMPLE_V1 = struct.Struct("<IBBhhhhhhhhHBBBBbbbB")
 SAMPLE_V2 = struct.Struct("<IBBhhhhhhhhHBBBBbbbBBb")  # v2: + below_cm, stick_r
 SAMPLE_V3 = struct.Struct("<IBBhhhhhhhhHBBBBbbbBBbhhhHhHH")  # v3: + ax ay az, baro, baro_c, below_mm, front_mm
 SAMPLE_V4 = struct.Struct("<IBBhhhhhhhhHBBBBbbbBBbhhhHhHHbBH")  # v4: + height network (shadow): nn_a, nn_ok, nn_us
-SAMPLE = struct.Struct("<IBBhhhhhhhhHBBBBbbbBBbhhhHhHHbbbbHH")  # v5: pilot network 4 outputs, nn_us, loop_max_us
+SAMPLE_V5 = struct.Struct("<IBBhhhhhhhhHBBBBbbbBBbhhhHhHHbbbbHH")  # v5: pilot network 4 outputs, nn_us, loop_max_us
+SAMPLE = struct.Struct("<IBBhhhhhhhhHBBBBbbbBBbhhhHhHHbbbbHHhhhh")  # v6: + est_alt, est_vz, vz, push
 FAST_HDR = struct.Struct("<HHIII")  # header spare bytes: fast burst sample size, nominal Hz, count, t0 ms, t1 ms (0 before fw 0.4.4)
 FAST = struct.Struct("<hhhhhBBBBbbbB")  # p q r (deg/s*10), roll pitch (deg*100), 4 motors, sticks x y r (*100), mode
 FAST_COLUMNS = ["t", "mode", "p", "q", "r", "roll", "pitch", "m_fr", "m_fl", "m_rr", "m_rl", "stick_x", "stick_y", "stick_r"]
@@ -45,7 +47,7 @@ MODES = {0: "INIT", 1: "CAL", 2: "FLY", 3: "PARK", 4: "LOG", 5: "LAND", 6: "FLIP
 COLUMNS = ["t", "mode", "link", "undervolt", "roll", "pitch", "yaw", "p", "q", "r", "alt", "alt_ref", "vbat",
            "m_fr", "m_fl", "m_rr", "m_rl", "stick_x", "stick_y", "stick_z", "front_cm", "below_cm", "stick_r",
            "ax", "ay", "az", "baro_pa", "baro_c", "baro_alt_m", "below_mm", "front_mm", "nn_t", "nn_r", "nn_p", "nn_y",
-           "nn_ok", "nn_us", "loop_max_us", "nn_on"]
+           "nn_ok", "nn_us", "loop_max_us", "nn_on", "est_alt", "est_vz", "vz", "push_g"]
 
 
 def decode(raw: bytes, stem: pathlib.Path) -> str:
@@ -56,7 +58,7 @@ def decode(raw: bytes, stem: pathlib.Path) -> str:
                else 1 / (fast_rate * 0.82) if fast_rate else 0.0)
     if not fast_t1 and fast_n:
         fast_t0 = fast_t0 + (fast_n - 1) * (1000 / fast_rate - 1000 * fast_dt)  # t0 was computed at the nominal rate
-    fmt = {SAMPLE_V1.size: SAMPLE_V1, SAMPLE_V2.size: SAMPLE_V2, SAMPLE_V3.size: SAMPLE_V3, SAMPLE_V4.size: SAMPLE_V4, SAMPLE.size: SAMPLE}.get(sample_size)
+    fmt = {SAMPLE_V1.size: SAMPLE_V1, SAMPLE_V2.size: SAMPLE_V2, SAMPLE_V3.size: SAMPLE_V3, SAMPLE_V4.size: SAMPLE_V4, SAMPLE_V5.size: SAMPLE_V5, SAMPLE.size: SAMPLE}.get(sample_size)
     if magic != MAGIC or fmt is None:
         raise ValueError(f"{stem}: not a black box record (version {version})")
     with stem.with_suffix(".csv").open("w", newline="") as f:
@@ -68,13 +70,13 @@ def decode(raw: bytes, stem: pathlib.Path) -> str:
             (t, mode, fl, roll, pitch, yaw, p, q, r, alt, ref, mv, fr, fl_, rr, rl, sx, sy, sz, front) = v[:20]
             below, sr = (v[20], v[21] / 100) if fmt is not SAMPLE_V1 else ("", "")
             extra = [""] * 15
-            if fmt in (SAMPLE_V3, SAMPLE_V4, SAMPLE):
+            if fmt in (SAMPLE_V3, SAMPLE_V4, SAMPLE_V5, SAMPLE):
                 ax, ay, az, baro, baro_c, below_mm, front_mm = v[22:29]
                 pa = 80000 + baro / 2 if baro else None
                 if pa and p0 is None:
                     p0 = pa
                 balt = f"{44330 * (1 - (pa / p0) ** 0.1903):.3f}" if pa else ""
-                if fmt is SAMPLE:
+                if fmt in (SAMPLE_V5, SAMPLE):
                     nn = [v[29] / 100, v[30] / 100, v[31] / 100, v[32] / 100, (fl >> 2) & 1, v[33], v[34]]
                 elif fmt is SAMPLE_V4:
                     nn = [v[29] / 100, "", "", "", v[30], v[31], ""]
@@ -84,7 +86,8 @@ def decode(raw: bytes, stem: pathlib.Path) -> str:
             w.writerow([f"{(t - t0) / 1000:.2f}", MODES.get(mode, mode), fl & 1, (fl >> 1) & 1,
                         roll / 100, pitch / 100, yaw / 100, p / 10, q / 10, r / 10, alt / 1000, ref / 1000,
                         mv / 1000, fr, fl_, rr, rl, sx / 100, sy / 100, sz / 100, front, below, sr, *extra,
-                        (fl >> 3) & 1])  # nn_on (fw 0.7.0+): the pilot network was driving the motors
+                        (fl >> 3) & 1,  # nn_on (fw 0.7.0+): the pilot network was driving the motors
+                        *([x / 1000 for x in v[35:39]] if fmt is SAMPLE else [""] * 4)])
     events = raw[HEADER.size + n * fmt.size:][:ev_len].decode("utf-8", "replace")
     # Event lines carry the drone's millis(); make them relative to the first sample like the CSV
     lines = []
