@@ -18,6 +18,9 @@
 #define HOLD_SET      0.1f   // m/s: slower than this after braking, the spot is here
 #define HOLD_BLIND_MS 300    // no usable reading for this long: no view
 #define HOLD_MIN_M    0.12f
+// What Int settles on is mostly the level error. Averaged after LEVEL_AFTER_S on one spot without turning, over LEVEL_FOR_S
+#define LEVEL_AFTER_S 3.0f
+#define LEVEL_FOR_S   5.0f
 #define STICK_RAD     0.628f // tilt at 1 Stick unit (flight_control.cpp: 0.5 * PI * 0.4)
 // Something is wrong (a sensor that reads backwards speeds it up): moving this fast long after the sticks were let go
 #define FAULT_SPEED   0.6f
@@ -29,11 +32,20 @@ volatile bool Holding = false;
 static float Err[2], Vel[2], Int[2];  // forward, right
 static bool Set = false, Fault = false;
 static float Centred_s = 0.0f, Fast_s = 0.0f;
+static float Steady_s = 0.0f, Level_s = 0.0f, Level_sum[2];
 
 void poshold_start(void) {
     for (int k = 0; k < 2; k++) Err[k] = Vel[k] = Int[k] = 0.0f;
     Set = Fault = false;
     Centred_s = Fast_s = 0.0f;
+    Steady_s = Level_s = Level_sum[0] = Level_sum[1] = 0.0f;
+}
+
+bool poshold_level(float *roll, float *pitch) {
+    if (Fault || Level_s < LEVEL_FOR_S) return false;
+    *pitch = -Level_sum[0] / Level_s / 9.81f;  // forward = nose down
+    *roll  = Level_sum[1] / Level_s / 9.81f;
+    return true;
 }
 
 void poshold_blocked(void) {
@@ -93,6 +105,12 @@ void poshold_update(float dt) {
             const float e = constrain(HOLD_P * Err[k], -HOLD_SPEED, HOLD_SPEED) - Vel[k];
             Int[k]        = constrain(Int[k] + HOLD_I * e * dt, -HOLD_I_MAX, HOLD_I_MAX);
             acc[k]        = HOLD_V * e + Int[k];
+        }
+        const bool steady = Set && speed < 0.2f && fabsf(Yaw_rate) < 0.2f && Mode == FLIGHT_MODE;
+        Steady_s = steady ? Steady_s + dt : 0.0f;
+        if (Steady_s > LEVEL_AFTER_S) {
+            Level_s += dt;
+            for (int k = 0; k < 2; k++) Level_sum[k] += Int[k] * dt;
         }
         Holding = true;
     }

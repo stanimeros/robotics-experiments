@@ -54,6 +54,7 @@ def fly(seg, n=8, rot_noise=None, seed=1):
     loops = int(t[-1] * S.LOOP_HZ)
     idx = np.searchsorted(t, np.arange(loops) / S.LOOP_HZ, side="right") - 1
     s = S.Sim3D(n, seed, randomize=False)
+    s.hold.on = "hold" in seg and bool(seg.hold.any())  # firmware before 0.10.0 had none
     if rot_noise is not None:
         s.rot_noise_scale = rot_noise
     s.z[:] = s.z_est[:] = seg.alt.iloc[0]

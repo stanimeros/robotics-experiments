@@ -2,8 +2,9 @@
 //
 // Hop: take off to P_alt, hold altitude, land by itself after CLIMB_MS + P_hover.
 // Manual: once the app sends a non-zero stick, the hop timer is off and it flies until landed.
-// Hop always calibrates first, on the ground: re-runs the gyro calibration, then measures how far
-// "level" is off and subtracts it from roll/pitch. So hop only from flat ground.
+// Hop calibrates the gyro first, on the ground: the drone must be still, but may stand up to START_MAX_DEG tilted.
+// "Level" (how far the sensor sits from it) is measured on the ground only once, the first time, on flat ground. It is
+// kept in flash, and every flight that holds its place for a while corrects it a little.
 // Obstacle stop: forward stick is ignored when the front ToF sees something within FRONT_STOP_MM,
 // and the drone tilts back, harder the closer it gets. Front only: no sensors on the sides or back.
 // Failsafes, checked every loop (400 Hz):
@@ -14,6 +15,7 @@
 #include "poshold.hpp"
 #include "mission.hpp"
 #include <Arduino.h>
+#include <Preferences.h>
 #include <math.h>
 #include "flight_control.hpp"
 #include "sensor.hpp"
@@ -51,9 +53,12 @@
 
 #define TRIM_SETTLE_LOOPS  200  // 0.5 s for the attitude estimate to settle after the gyro calibration
 #define TRIM_SAMPLE_LOOPS  200  // then average 0.6 s
-#define QUICK_LOOPS        100  // hop again soon after a calibration: 0.3 s to see that it still holds
+#define QUICK_SETTLE       70   // hop again soon after a calibration: 0.2 s for the attitude estimate,
+#define QUICK_LOOPS        100  // 0.3 s to see that the gyro offset still holds
 #define QUICK_MS           600000
-#define QUICK_DEG          1.0f  // level error
+#define START_MAX_DEG      5.0f  // take off from this tilted at most: it slides ~0.6 m before it has levelled out (sim)
+#define LEVEL_LEARN        0.5f  // part of the level error a flight showed that goes into the stored level: the rest may be draught
+#define LEVEL_STEP_DEG     0.5f  // at most this much per flight
 #define QUICK_DPS          1.0f  // gyro error
 #define TRIM_MAX_DEG       3.0f // more than this is not a trim error: the surface is not flat. Real trim is
                                 // -0.5..-0.9 deg; flight 7 accepted -4.6 and flew tilted into a shelf
@@ -73,6 +78,7 @@ static int Trim_count            = -1;  // -1 idle, else loops spent parked sinc
 static float Trim_roll_sum = 0, Trim_pitch_sum = 0;
 static uint32_t Calibrated_ms    = 0;   // last good calibration, 0 = none to rely on
 static int Quick_count           = -1;  // -1 idle, else loops of the quick check
+static bool Level_known          = false;  // Trim_roll/pitch hold a level measured before (this boot or from flash)
 static bool Takeoff_pending      = false;  // Hop pressed: calibrating, takes off when done
 
 static const char *mode_name(uint8_t m) {
@@ -187,7 +193,6 @@ void mission_manual_input(void) {
 }
 
 static void start_flight(void) {
-    for (int i = 0; i < 20; i++) ahrs_reset();
     Stick[AILERON] = Stick[ELEVATOR] = Stick[THROTTLE] = Stick[RUDDER] = 0;
     Manual          = false;
     baro_reset();
@@ -199,13 +204,59 @@ static void start_flight(void) {
     link_log('I', "takeoff: hop to %.2f m, hover %.0f s", (float)P_alt, (float)P_hover);
 }
 
+static void level_load(void) {  // once, at the first Hop after boot
+    static bool tried = false;
+    if (tried) return;
+    tried = true;
+    Preferences p;
+    if (!p.begin("level", true)) return;  // never saved
+    const float r = p.getFloat("roll", NAN), q = p.getFloat("pitch", NAN);
+    p.end();
+    const float most = TRIM_MAX_DEG * (float)DEG_TO_RAD;
+    if (!(fabsf(r) <= most && fabsf(q) <= most)) return;  // also NAN
+    Trim_roll   = r;
+    Trim_pitch  = q;
+    Level_known = true;
+}
+
+static void level_save(void) {  // motors off only: writing flash stops the loop for a moment
+    Level_known = true;
+    Preferences p;
+    if (!p.begin("level", false)) {
+        link_log('E', "level not saved");
+        return;
+    }
+    p.putFloat("roll", Trim_roll);
+    p.putFloat("pitch", Trim_pitch);
+    p.end();
+}
+
+static void level_learn(void) {  // after a landing, parked
+    float r, q;
+    if (!Level_known || !poshold_level(&r, &q)) return;
+    const float step = LEVEL_STEP_DEG * (float)DEG_TO_RAD, most = TRIM_MAX_DEG * (float)DEG_TO_RAD;
+    Trim_roll  = constrain(Trim_roll + constrain(LEVEL_LEARN * r, -step, step), -most, most);
+    Trim_pitch = constrain(Trim_pitch + constrain(LEVEL_LEARN * q, -step, step), -most, most);
+    level_save();
+    link_log('I', "level learned in the air: was off %.1f / %.1f, now roll %.1f, pitch %.1f deg", r * RAD_TO_DEG, q * RAD_TO_DEG,
+             Trim_roll * RAD_TO_DEG, Trim_pitch * RAD_TO_DEG);
+}
+
 static void start_calibration(void) {
-    Trim_roll = Trim_pitch = 0;  // measure the raw angles
+    if (!Level_known) Trim_roll = Trim_pitch = 0;  // measure the raw angles
     OffsetCounter = 0;           // without this the gyro calibration would be skipped
     Mode          = INIT_MODE;   // stock INIT -> CAL (gyro, 2 s) -> PARK
     Trim_count    = 0;
     Trim_roll_sum = Trim_pitch_sum = 0;
-    link_log('I', "calibrating before takeoff: keep it flat and still");
+    link_log('I', Level_known ? "calibrating before takeoff: keep it still" : "first calibration: keep it flat and still");
+}
+
+// Standing too tilted to take off? Says so and cancels.
+static bool too_tilted(float r, float p, float most) {
+    if (fabsf(r) * RAD_TO_DEG <= most && fabsf(p) * RAD_TO_DEG <= most) return false;
+    Takeoff_pending = false;
+    link_log('W', "takeoff cancelled: tilted %.1f / %.1f deg, %.0f at most", r * RAD_TO_DEG, p * RAD_TO_DEG, most);
+    return true;
 }
 
 static void takeoff_now(void) {
@@ -221,25 +272,35 @@ static void takeoff_now(void) {
         start_flight();
 }
 
-// Hop soon after a good calibration: 0.3 s parked and still, to see that level and gyro still read the same, then go.
+// Hop soon after a good calibration: 0.3 s parked and still, to see that the gyro still reads the same, then go.
 // Anything off, and it calibrates as usual.
 static void quick_check_update(void) {
     static float sum[5];
     if (Quick_count < 0) return;
     if (!Takeoff_pending || Mode != PARKING_MODE) {
         Quick_count = -1;
+        ahrs_set_gain(AHRS_NORMAL_GAIN);
         return;
     }
-    if (Quick_count == 0) memset(sum, 0, sizeof(sum));
+    if (Quick_count == 0) {
+        memset(sum, 0, sizeof(sum));
+        ahrs_set_gain(AHRS_SETTLE_GAIN);
+    }
+    if (Quick_count == QUICK_SETTLE) ahrs_set_gain(AHRS_NORMAL_GAIN);
+    if (Quick_count < QUICK_SETTLE) {
+        Quick_count++;
+        return;
+    }
     const float now[5] = {Roll_angle, Pitch_angle, Roll_rate, Pitch_rate, Yaw_rate};
     for (int k = 0; k < 5; k++) sum[k] += now[k] * (float)RAD_TO_DEG / QUICK_LOOPS;
-    if (++Quick_count < QUICK_LOOPS) return;
+    if (++Quick_count < QUICK_SETTLE + QUICK_LOOPS) return;
     Quick_count = -1;
-    if (fabsf(sum[0]) > QUICK_DEG || fabsf(sum[1]) > QUICK_DEG || fabsf(sum[2]) > QUICK_DPS || fabsf(sum[3]) > QUICK_DPS ||
+    if (fabsf(sum[2]) > QUICK_DPS || fabsf(sum[3]) > QUICK_DPS ||
         fabsf(sum[4]) > QUICK_DPS) {
         start_calibration();
         return;
     }
+    if (too_tilted(sum[0] * (float)DEG_TO_RAD, sum[1] * (float)DEG_TO_RAD, START_MAX_DEG)) return;
     Roll_rate_offset  = Roll_rate_offset + sum[2] * (float)DEG_TO_RAD;
     Pitch_rate_offset = Pitch_rate_offset + sum[3] * (float)DEG_TO_RAD;
     Yaw_rate_offset   = Yaw_rate_offset + sum[4] * (float)DEG_TO_RAD;
@@ -262,15 +323,13 @@ static void calibration_update(void) {
 
     float r = Trim_roll_sum / TRIM_SAMPLE_LOOPS, p = Trim_pitch_sum / TRIM_SAMPLE_LOOPS;
     Trim_count = -1;
-    if (fabsf(r) * RAD_TO_DEG > TRIM_MAX_DEG || fabsf(p) * RAD_TO_DEG > TRIM_MAX_DEG) {
-        Takeoff_pending = false;
-        link_log('W', "takeoff cancelled: tilted %.1f / %.1f deg, put it on flat ground", r * RAD_TO_DEG,
-                 p * RAD_TO_DEG);
-        return;
+    if (too_tilted(r, p, Level_known ? START_MAX_DEG : TRIM_MAX_DEG)) return;
+    if (!Level_known) {
+        Trim_roll  = r;
+        Trim_pitch = p;
+        level_save();
     }
-    Trim_roll  = r;
-    Trim_pitch = p;
-    link_log('I', "calibrated: level trim roll %.1f, pitch %.1f deg", r * RAD_TO_DEG, p * RAD_TO_DEG);
+    link_log('I', "calibrated: level trim roll %.1f, pitch %.1f deg", Trim_roll * RAD_TO_DEG, Trim_pitch * RAD_TO_DEG);
 
     Calibrated_ms = millis();
     takeoff_now();
@@ -326,13 +385,14 @@ void mission_update(void) {
         else if (!tof_fresh(TOF_FRESH_MS))
             link_log('E', "takeoff refused: height sensor (bottom ToF) silent");
         // No tilt check here: a bad gyro offset makes the estimate drift, and the calibration below
-        // is what fixes it. calibration_update() refuses takeoff if it is really tilted (TRIM_MAX_DEG).
+        // is what fixes it. calibration_update() refuses takeoff if it is really tilted (START_MAX_DEG).
         else if (Takeoff_pending || Trim_count >= 0)
             link_log('W', "takeoff refused: already calibrating");
         else if (blackbox_busy())
             link_log('W', "takeoff refused: black box is saving or sending, try again in a moment");
         else {
             Takeoff_pending = true;
+            level_load();
             if (Calibrated_ms && millis() - Calibrated_ms < QUICK_MS)
                 Quick_count = 0;
             else
@@ -394,6 +454,8 @@ void mission_update(void) {
         // The stock code cuts the motors on its own when acceleration goes over 2 g (a jolt)
         if (Mode == PARKING_MODE && (Last_mode == FLIGHT_MODE || Last_mode == AUTO_LANDING_MODE) && OverG_flag)
             Calibrated_ms = 0, link_log('E', "motors cut: jolt over 2 g (stock over-G protection)");
+        else if (Mode == PARKING_MODE && Last_mode == AUTO_LANDING_MODE && Calibrated_ms)  // a normal landing, not a kill
+            level_learn();
         link_log('I', "mode %s -> %s (alt %.2f m, bat %.2f V)", Last_mode == 255 ? "-" : mode_name(Last_mode),
                  mode_name(Mode), (float)Altitude2, (float)Voltage);
         Last_mode = Mode;

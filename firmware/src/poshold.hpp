@@ -6,4 +6,6 @@ extern volatile bool Holding;  // it is steering right now
 
 void poshold_start(void);               // at takeoff
 void poshold_update(float dt);          // every loop, after the sticks and before the obstacle brake
+// Level error (rad) this flight's hold had to lean against, averaged over its steady part. false: not enough of it.
+bool poshold_level(float *roll, float *pitch);
 void poshold_blocked(void);             // the obstacle brake took over: forget the spot ahead

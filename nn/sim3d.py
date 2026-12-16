@@ -64,6 +64,11 @@ MAX_LAG_S = 0.5
 # up to SURF_LEFT of it wrong). Firmware 0.9.4 only notices changes over 0.25 m, in up to 0.5 s: it must get
 # a quicker check that also catches a stair (~0.17 m) before a network trained on this flies over one.
 SURF_H, SURF_NOTICE, SURF_LEFT, SURF_EVERY = (0.08, 0.6), (0.05, 0.35), 0.1, 4.0
+# Floor sensor (PMW3901, firmware flow.cpp): a speed over the floor every FLOW_EVERY loops, FLOW_LATE loops old, scale and
+# noise per drone; blind now and then (v9 flight 2: 10% of the time), below 8 cm and above 2 m.
+FLOW_EVERY, FLOW_LATE, FLOW_SCALE, FLOW_NOISE = 6, (2, 12), (0.85, 1.15), 0.05
+FLOW_SEES, FLOW_BLIND = 9.0, (0.3, 2.0)  # s: mean time between blind spots, how long one lasts
+AIR_XY, AIR_XY_TAU = 0.08, 1.5           # m/s^2, s: wandering sideways push, fitted on v10 flight 2 (hold: 0.17 x 0.11 m in 18 s, sim 0.16 x 0.12)
 ACC_NOISE = 0.3  # g per physics step, ~0.05 g after the 30 ms filter (propeller vibration)
 
 
@@ -71,6 +76,55 @@ def stick_tilt_ref(x):
     """App stick (-1..1) -> tilt target (rad), as rc.cpp + flight_control.cpp (angle mode)."""
     s = STICK_TILT_SCALE * ((1 - STICK_EXPO) * x + STICK_EXPO * x ** 3)
     return np.clip(0.5 * np.pi * 0.4 * s, -MAX_TILT_REF, MAX_TILT_REF)
+
+
+class PosHold:
+    """firmware/src/poshold.cpp: with the sticks centred, the tilt that stops the drone and keeps it over its spot.
+    Arrays are n x 2: forward, right. roll_ref / pitch_ref: the tilt target, from the sticks or from this."""
+    P, SPEED, V, I, I_MAX, TILT, REACH, SET, BLIND_S, MIN_M = 1.0, 0.3, 1.8, 0.5, 0.35, 0.105, 0.5, 0.1, 0.3, 0.12
+
+    def __init__(self, n):
+        self.on = True
+        self.err, self.vel, self.int, self.true_err, self.acc = (np.zeros((n, 2)) for _ in range(5))
+        self.set, self.view, self.blind_t = np.zeros(n, bool), np.zeros(n, bool), np.full(n, 9.0)
+
+    def reset(self, m):
+        for a in (self.err, self.vel, self.int, self.true_err, self.acc):
+            a[m] = 0
+        self.set[m] = self.view[m] = False
+        self.blind_t[m] = 9.0
+
+    def update(self, s, dt):
+        turn = s.r_m * dt
+        for a in (self.err, self.vel, self.int, self.true_err):
+            f = a[:, 0].copy()
+            a[:, 0] += turn * a[:, 1]
+            a[:, 1] -= turn * f
+        self.vel += 0.8 * G * dt * np.stack([-np.sin(s.pitch_m), np.sin(s.roll_m)], 1)
+        got = s.flow_new & s.flow_good
+        self.vel += np.where(got[:, None], 0.2 * (s.flow - self.vel), 0.0)
+        self.blind_t = np.where(got, 0.0, self.blind_t + dt)
+        self.view = self.blind_t < self.BLIND_S
+        self.vel -= np.where(self.view[:, None], 0.0, self.vel * 2 * dt)
+        low = s.below < self.MIN_M
+        pushed = (s.stick_x != 0) | (s.stick_y != 0)
+        self.set &= ~(pushed | ~self.view | low)
+        self.set |= self.view & ~pushed & ~low & (np.hypot(*self.vel.T) < self.SET)
+        real = np.stack([s.u, s.v], 1)
+        k = self.set[:, None]
+        self.err = np.where(k, np.clip(self.err - self.vel * dt, -self.REACH, self.REACH), 0.0)
+        self.true_err = np.where(k, self.true_err - real * dt, 0.0)  # for the reward and the critic, not on the drone
+        e = np.clip(self.P * self.err, -self.SPEED, self.SPEED) - self.vel
+        works = (self.view & ~pushed & ~low)[:, None]
+        self.int = np.where(works, np.clip(self.int + self.I * e * dt, -self.I_MAX, self.I_MAX), self.int)
+        self.acc = np.where(low[:, None] | (not self.on), 0.0, np.where(works, self.V * e + self.int, self.int))
+
+    def refs(self, s):
+        """Tilt targets (roll, pitch), rad."""
+        pushed = (s.stick_x != 0) | (s.stick_y != 0)
+        t = np.clip(self.acc / G, -self.TILT, self.TILT)
+        return (np.where(pushed, stick_tilt_ref(s.stick_x), t[:, 1]),
+                np.where(pushed, stick_tilt_ref(STICK_PITCH_SIGN * s.stick_y), -t[:, 0]))
 
 
 class Sim3D(sim.Sim):
@@ -103,6 +157,12 @@ class Sim3D(sim.Sim):
             self.surf, self.surf_t, self.surf_fix = np.zeros(n), np.zeros(n), np.zeros(n)
             self.surf_goal, self.surf_rest, self.surf_err, self.surf_slow = (np.zeros(n) for _ in range(4))
             self.surf_edge = np.zeros(n, bool)
+            self.hold = PosHold(n)
+            self.slope = np.zeros((n, 2))  # roll, pitch of what it stands on (rad)
+            self.flow, self.air_xy = np.zeros((n, 2)), np.zeros((n, 2))
+            self.flow_new, self.flow_good = np.zeros(n, bool), np.zeros(n, bool)
+            self.flow_late, self.flow_k, self.sees_t = np.zeros(n, int), np.ones(n), np.zeros(n)
+            self.uvbuf, self.loops = np.zeros((FLOW_LATE[1] + 1, n, 2)), 0
         super().reset(m)
         k = m.sum()
         for a in ("roll pitch yaw p q r p_m q_m r_m roll_m pitch_m yaw_m stick_x stick_y stick_r u v off_r off_p".split()):
@@ -144,6 +204,13 @@ class Sim3D(sim.Sim):
         self.duty_prev[m] = d0[:, None]
         self.duty_held[m] = d0[:, None]
         self.rot_noise[m] = 0
+        self.hold.reset(m)
+        self.flow[m] = self.uvbuf[:, m] = 0
+        self.flow_new[m] = self.flow_good[m] = False
+        self.flow_late[m] = self.rng.integers(*FLOW_LATE, k) if self.randomize else 6
+        self.flow_k[m] = self._u(*FLOW_SCALE, m, 1.0)
+        self.sees_t[m] = self.rng.exponential(FLOW_SEES, k) if self.randomize else 1e9
+        self.air_xy[m] = self.rng.normal(0, AIR_XY, (k, 2))
         self.xy_left[m] = self.rng.uniform(0.5, 2.0, k)
         # measured values before the first step
         if not hasattr(self, "vz_est_n"):
@@ -166,7 +233,8 @@ class Sim3D(sim.Sim):
             self.stick_x[new] = np.where(r < 0.3, mag(), 0.0)
             self.stick_y[new] = np.where((r > 0.2) & (r < 0.55), mag(), 0.0)
             self.stick_r[new] = np.where(r > 0.85, self.rng.choice([-1.0, 1.0], k), 0.0)
-            self.xy_left[new] = self.rng.uniform(0.3, 2.0, k)
+            still = (self.stick_x[new] == 0) & (self.stick_y[new] == 0)  # let it hold its place for a while
+            self.xy_left[new] = np.where(still, self.rng.uniform(0.5, 5.0, k), self.rng.uniform(0.3, 2.0, k))
 
     def step4(self, duty4):
         """One control loop with the four commanded motor duties (n x 4, order FR, FL, RR, RL)."""
@@ -205,8 +273,10 @@ class Sim3D(sim.Sim):
             qd = self.A_p * scale * (fr + fl - rr - rl) * 4 - self.D_rp * self.q + bq + rn[:, 1]
             rd = self.A_y * scale * (fr + rl - fl - rr) * 4 - self.D_y * self.r + br + rn[:, 2]
             # moving sideways: the props' airflow pushes the drone back toward level (rotor drag / blade flapping)
-            self.u += (-G * np.sin(self.pitch) - H_DRAG * self.u) * h   # forward speed (nose down = forward)
-            self.v += (G * np.sin(self.roll) - H_DRAG * self.v) * h     # rightward speed (right side down = right)
+            self.air_xy += (-self.air_xy * h + AIR_XY * np.sqrt(2 * AIR_XY_TAU * h) * self.rng.normal(0, 1, (self.n, 2))) / AIR_XY_TAU
+            u, v_ = self.u, self.v  # forward (nose down), rightward (right side down); turning swaps one into the other
+            self.u = u + (-G * np.sin(self.pitch) - H_DRAG * u + self.r * v_ + self.air_xy[:, 0]) * h
+            self.v = v_ + (G * np.sin(self.roll) - H_DRAG * v_ - self.r * u + self.air_xy[:, 1]) * h
             pd = pd - self.k_flap * flow * self.v
             qd = qd + self.k_flap * flow * self.u
             if self.hits:
@@ -216,10 +286,10 @@ class Sim3D(sim.Sim):
             self.q += qd * h
             self.r += rd * h
             if getattr(self, "floor", False) and self.on_ground.any():
-                g = self.on_ground  # on its legs: no rotation, level, not sliding
+                g = self.on_ground  # on its legs: no rotation, as tilted as what it stands on, not sliding
                 self.p[g] = self.q[g] = self.r[g] = 0
-                self.roll[g] *= 0.9
-                self.pitch[g] *= 0.9
+                self.roll[g] += 0.1 * (self.slope[g, 0] - self.roll[g])
+                self.pitch[g] += 0.1 * (self.slope[g, 1] - self.pitch[g])
                 self.u[g] = self.v[g] = 0
             # Euler ZYX kinematics
             cr, sr, cp, tp = np.cos(self.roll), np.sin(self.roll), np.cos(self.pitch), np.tan(self.pitch)
@@ -254,8 +324,26 @@ class Sim3D(sim.Sim):
         self.acc_m = self.acc.copy()
         for a, x in before.items():
             getattr(self, a)[paused] = x[paused]
+        self._flow_sensor(1 / LOOP_HZ)
+        self.hold.update(self, 1 / LOOP_HZ)
         crashed |= np.arccos(np.clip(np.cos(self.roll) * np.cos(self.pitch), -1, 1)) > TILT_CRASH
         return crashed
+
+    def _flow_sensor(self, dt):
+        self.uvbuf[self.loops % len(self.uvbuf)] = np.stack([self.u, self.v], 1)
+        self.flow_new[:] = self.loops % FLOW_EVERY == 0
+        if self.flow_new[0]:
+            old = self.uvbuf[(self.loops - self.flow_late) % len(self.uvbuf), np.arange(self.n)]
+            self.flow = old * self.flow_k[:, None] + self.rng.normal(0, FLOW_NOISE, (self.n, 2))
+            h = self.z - self.surf
+            self.flow_good = (h > 0.08) & (h < 2.0) & (self.sees_t > 0)
+        self.sees_t -= dt
+        over = self.sees_t < -2.0
+        if self.randomize:  # blind from 0 down to -how long; drawn by starting that far in
+            start = (self.sees_t <= 0) & (self.sees_t > -dt)
+            self.sees_t = np.where(start, -2.0 + self.rng.uniform(*FLOW_BLIND, self.n) - dt, self.sees_t)
+            self.sees_t = np.where(over, self.rng.exponential(FLOW_SEES, self.n), self.sees_t)
+        self.loops += 1
 
     @property
     def below(self):
@@ -341,7 +429,7 @@ def mix(thrust_duty, roll, pitch, yaw):
 
 
 class FirmwarePID3D:
-    """The firmware's full control chain (fw 0.9.6), vectorised: height (sim.FirmwarePID), angle -> rate PIDs, heading
+    """The firmware's full control chain (fw 0.10.0), vectorised: position hold, height (sim.FirmwarePID), angle -> rate PIDs, heading
     hold, mixer, duty filter, 0..0.95."""
 
     def __init__(self, n):
@@ -367,8 +455,7 @@ class FirmwarePID3D:
 
     def attitude(self, s, thrust_duty):
         dt = self.dt
-        roll_ref = stick_tilt_ref(s.stick_x)
-        pitch_ref = stick_tilt_ref(STICK_PITCH_SIGN * s.stick_y)  # forward stick = nose down
+        roll_ref, pitch_ref = s.hold.refs(s)
         p_ref = self.phi.update(roll_ref - s.roll_m, dt)
         q_ref = self.theta.update(pitch_ref - s.pitch_m, dt)
         turning = s.stick_r != 0

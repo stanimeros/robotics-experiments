@@ -366,7 +366,7 @@ void loop_400Hz(void) {
         if (rc_isconnected() == 0) Mode = AUTO_LANDING_MODE;
         // if (Range0flag == 20) Mode = AUTO_LANDING_MODE;
         if (OverG_flag == 1) Mode = PARKING_MODE;
-        if (Mode != OldMode) ahrs_reset();
+        // No ahrs_reset() here (stock): it says "level now", wrong when it starts from a tilted surface
 
         // Get command
         get_command();
