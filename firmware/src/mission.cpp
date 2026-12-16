@@ -11,6 +11,7 @@
 //   land command, link lost, hop finished,
 //   above CEILING_M, or battery low          -> automatic landing
 #include "flow.hpp"
+#include "poshold.hpp"
 #include "mission.hpp"
 #include <Arduino.h>
 #include <math.h>
@@ -49,7 +50,11 @@
 #define BACKOFF_STICK      0.16f // Stick units back when 0.2 m inside FRONT_AIM_M, about 6 deg
 
 #define TRIM_SETTLE_LOOPS  200  // 0.5 s for the attitude estimate to settle after the gyro calibration
-#define TRIM_SAMPLE_LOOPS  400  // then average 1 s
+#define TRIM_SAMPLE_LOOPS  200  // then average 0.6 s
+#define QUICK_LOOPS        100  // hop again soon after a calibration: 0.3 s to see that it still holds
+#define QUICK_MS           600000
+#define QUICK_DEG          1.0f  // level error
+#define QUICK_DPS          1.0f  // gyro error
 #define TRIM_MAX_DEG       3.0f // more than this is not a trim error: the surface is not flat. Real trim is
                                 // -0.5..-0.9 deg; flight 7 accepted -4.6 and flew tilted into a shelf
 #define AHRS_SETTLE_GAIN   1.0f // Madgwick beta while settling: a 30 deg error is gone in ~0.2 s
@@ -66,6 +71,8 @@ static uint8_t Last_mode         = 255;
 static volatile bool Manual      = false;
 static int Trim_count            = -1;  // -1 idle, else loops spent parked since calibration started
 static float Trim_roll_sum = 0, Trim_pitch_sum = 0;
+static uint32_t Calibrated_ms    = 0;   // last good calibration, 0 = none to rely on
+static int Quick_count           = -1;  // -1 idle, else loops of the quick check
 static bool Takeoff_pending      = false;  // Hop pressed: calibrating, takes off when done
 
 static const char *mode_name(uint8_t m) {
@@ -126,7 +133,8 @@ static bool touchdown(void) {
 
 static void kill(const char *reason) {
     motor_stop();
-    Mode = PARKING_MODE;
+    Mode          = PARKING_MODE;
+    Calibrated_ms = 0;
     link_log('E', "KILL: %s", reason);
 }
 
@@ -187,6 +195,7 @@ static void start_flight(void) {
     Alt_ref         = P_alt;
     Flight_start_ms = millis();
     flow_reset();
+    poshold_start();
     link_log('I', "takeoff: hop to %.2f m, hover %.0f s", (float)P_alt, (float)P_hover);
 }
 
@@ -197,6 +206,45 @@ static void start_calibration(void) {
     Trim_count    = 0;
     Trim_roll_sum = Trim_pitch_sum = 0;
     link_log('I', "calibrating before takeoff: keep it flat and still");
+}
+
+static void takeoff_now(void) {
+    if (!Takeoff_pending) return;
+    Takeoff_pending = false;
+    if (!rc_isconnected())
+        link_log('W', "takeoff cancelled: no heartbeat");
+    else if (Voltage < MIN_TAKEOFF_VOLT)
+        link_log('W', "takeoff cancelled: battery %.2f V", (float)Voltage);
+    else if (!tof_fresh(TOF_FRESH_MS))
+        link_log('E', "takeoff cancelled: height sensor (bottom ToF) silent");
+    else
+        start_flight();
+}
+
+// Hop soon after a good calibration: 0.3 s parked and still, to see that level and gyro still read the same, then go.
+// Anything off, and it calibrates as usual.
+static void quick_check_update(void) {
+    static float sum[5];
+    if (Quick_count < 0) return;
+    if (!Takeoff_pending || Mode != PARKING_MODE) {
+        Quick_count = -1;
+        return;
+    }
+    if (Quick_count == 0) memset(sum, 0, sizeof(sum));
+    const float now[5] = {Roll_angle, Pitch_angle, Roll_rate, Pitch_rate, Yaw_rate};
+    for (int k = 0; k < 5; k++) sum[k] += now[k] * (float)RAD_TO_DEG / QUICK_LOOPS;
+    if (++Quick_count < QUICK_LOOPS) return;
+    Quick_count = -1;
+    if (fabsf(sum[0]) > QUICK_DEG || fabsf(sum[1]) > QUICK_DEG || fabsf(sum[2]) > QUICK_DPS || fabsf(sum[3]) > QUICK_DPS ||
+        fabsf(sum[4]) > QUICK_DPS) {
+        start_calibration();
+        return;
+    }
+    Roll_rate_offset  = Roll_rate_offset + sum[2] * (float)DEG_TO_RAD;
+    Pitch_rate_offset = Pitch_rate_offset + sum[3] * (float)DEG_TO_RAD;
+    Yaw_rate_offset   = Yaw_rate_offset + sum[4] * (float)DEG_TO_RAD;
+    link_log('I', "last calibration still good");
+    takeoff_now();
 }
 
 // Runs every loop: after the gyro calibration, samples the level trim while parked, then takes off
@@ -224,16 +272,8 @@ static void calibration_update(void) {
     Trim_pitch = p;
     link_log('I', "calibrated: level trim roll %.1f, pitch %.1f deg", r * RAD_TO_DEG, p * RAD_TO_DEG);
 
-    if (!Takeoff_pending) return;
-    Takeoff_pending = false;
-    if (!rc_isconnected())
-        link_log('W', "takeoff cancelled: no heartbeat");
-    else if (Voltage < MIN_TAKEOFF_VOLT)
-        link_log('W', "takeoff cancelled: battery %.2f V", (float)Voltage);
-    else if (!tof_fresh(TOF_FRESH_MS))
-        link_log('E', "takeoff cancelled: height sensor (bottom ToF) silent");
-    else
-        start_flight();
+    Calibrated_ms = millis();
+    takeoff_now();
 }
 
 static void center_sticks(void) {
@@ -293,18 +333,24 @@ void mission_update(void) {
             link_log('W', "takeoff refused: black box is saving or sending, try again in a moment");
         else {
             Takeoff_pending = true;
-            start_calibration();
+            if (Calibrated_ms && millis() - Calibrated_ms < QUICK_MS)
+                Quick_count = 0;
+            else
+                start_calibration();
         }
     } else if (req == REQ_LAND) {
         link_log('I', "land ignored: not flying (%s)", mode_name(Mode));
     }
     calibration_update();
+    quick_check_update();
 
     // Sticks steer while flying or landing with a live link (landing: tilt and turn only); otherwise centred
     const bool steering = (Mode == FLIGHT_MODE || Mode == AUTO_LANDING_MODE) && rc_isconnected();
     if (!steering) center_sticks();
     if (Mode == AUTO_LANDING_MODE) Stick[THROTTLE] = 0;
     if (Mode == FLIGHT_MODE && Alt_ref > ALT_REF_CAP) Alt_ref = ALT_REF_CAP;
+
+    poshold_update(Interval_time);
 
     // Obstacle stop (front only)
     static bool blocked = false;
@@ -331,7 +377,10 @@ void mission_update(void) {
         back = constrain(max(back, BACKOFF_STICK * constrain(-left / 0.2f, 0.0f, 1.0f)), 0.0f, BRAKE_MAX);
         // Only ever less forward than the pilot asks: pulling back harder than this always counts
         const float limit = back > 0 ? -back : most;
-        if (STICK_PITCH_SIGN * Stick[ELEVATOR] > limit) Stick[ELEVATOR] = STICK_PITCH_SIGN * limit;
+        if (STICK_PITCH_SIGN * Stick[ELEVATOR] > limit) {
+            Stick[ELEVATOR] = STICK_PITCH_SIGN * limit;
+            poshold_blocked();
+        }
     }
     if (near != blocked) {
         blocked = near;
@@ -344,7 +393,7 @@ void mission_update(void) {
     if (Mode != Last_mode) {
         // The stock code cuts the motors on its own when acceleration goes over 2 g (a jolt)
         if (Mode == PARKING_MODE && (Last_mode == FLIGHT_MODE || Last_mode == AUTO_LANDING_MODE) && OverG_flag)
-            link_log('E', "motors cut: jolt over 2 g (stock over-G protection)");
+            Calibrated_ms = 0, link_log('E', "motors cut: jolt over 2 g (stock over-G protection)");
         link_log('I', "mode %s -> %s (alt %.2f m, bat %.2f V)", Last_mode == 255 ? "-" : mode_name(Last_mode),
                  mode_name(Mode), (float)Altitude2, (float)Voltage);
         Last_mode = Mode;
@@ -354,10 +403,10 @@ void mission_update(void) {
 int mission_telemetry(char *buf, size_t len) {
     bool flying = (Mode == FLIGHT_MODE) || (Mode == AUTO_LANDING_MODE);
     float ft    = flying ? (millis() - Flight_start_ms) / 1000.0f : 0.0f;
-    int n = snprintf(buf, len, "mode=%s;alt=%.3f;ref=%.2f;bat=%.2f;roll=%.1f;pitch=%.1f;yaw=%.1f;front=%d;ft=%.1f;link=%d;nn=%d;vx=%.2f;vy=%.2f;fq=%d",
+    int n = snprintf(buf, len, "mode=%s;alt=%.3f;ref=%.2f;bat=%.2f;roll=%.1f;pitch=%.1f;yaw=%.1f;front=%d;ft=%.1f;link=%d;nn=%d;vx=%.2f;vy=%.2f;fq=%d;hold=%d",
                      Takeoff_pending ? "PREP" : mode_name(Mode), (float)Altitude2, flying ? (float)Alt_ref : (float)P_alt, (float)Voltage,
                      Roll_angle * (float)RAD_TO_DEG, Pitch_angle * (float)RAD_TO_DEG, Yaw_angle * (float)RAD_TO_DEG,
                      (int)Front_mm, ft, (int)rc_isconnected(), (int)Nn_selected, (float)Flow_vx, (float)Flow_vy,
-                     Flow_ok ? (Flow_good ? Flow_quality : 0) : -1);
+                     Flow_ok ? (Flow_good ? Flow_quality : 0) : -1, (int)Holding);
     return n < (int)len ? n : (int)len - 1;
 }

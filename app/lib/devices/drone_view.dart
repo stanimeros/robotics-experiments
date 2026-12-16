@@ -84,7 +84,7 @@ class _DroneViewState extends State<DroneView> {
                 _front(d.num('front')),
                 if ((d.num('fq') ?? -1) >= 0)
                   Flexible(
-                    child: FittedBox(fit: BoxFit.scaleDown, child: _moving(d.num('vx') ?? 0, d.num('vy') ?? 0, d.num('fq')!)),
+                    child: FittedBox(fit: BoxFit.scaleDown, child: _moving(d.num('vx') ?? 0, d.num('vy') ?? 0, d.num('fq')!, d.telemetry['hold'] == '1')),
                   ),
               ],
             ),
@@ -188,11 +188,16 @@ class _DroneViewState extends State<DroneView> {
   }
 
   /// Speed over the floor from the floor sensor (fw 0.9.9+), arrows as seen from behind the drone.
-  Widget _moving(double vx, double vy, double quality) {
+  Widget _moving(double vx, double vy, double quality, bool holding) {
     if (quality == 0) return const Readout(label: 'Moving', value: 'No view', color: Hud.amber);
     final forward = '${vx < 0 ? '↓' : '↑'}${vx.abs().toStringAsFixed(2)}';
     final side = '${vy < 0 ? '←' : '→'}${vy.abs().toStringAsFixed(2)}';
-    return Readout(label: 'Moving · floor ${quality.toStringAsFixed(0)}', value: '$forward $side', unit: 'm/s');
+    return Readout(
+      label: '${holding ? 'Holding' : 'Moving'} · floor ${quality.toStringAsFixed(0)}',
+      value: '$forward $side',
+      unit: 'm/s',
+      color: holding ? Hud.green : Hud.text,
+    );
   }
 
   /// Front distance; 9999 or anything past 2 m means nothing in range.

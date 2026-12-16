@@ -14,13 +14,23 @@ The network starts as a copy of the PID, then explores in a simulator (reinforce
 
 The PID stays on board: it is what the network is measured against, and it takes over and lands if the network gets into trouble.
 
+### Where this is going
+1. **Hold its place.** With the sticks centred it stays over its spot, using the floor movement sensor. First in the PID, which
+   then becomes the baseline to beat.
+2. **A network that feels where it is going.** It gets the drone's speed over the floor next to the height, barometer and motion
+   sensors, so it can learn steadier hovering, cleaner take-offs and landings, and more precise moves than the PID.
+3. **Follow directions.** Commands like "1 m forward, turn left, stop" in place of sticks: a planner gives the directions, the
+   pilot network flies them.
+4. **Do a task by itself.** For example map a room: fly a route, turn to measure the walls with the front sensor, avoid
+   obstacles, come back and land.
+
 ## What we changed over the original firmware
 Original: **https://github.com/m5stack/M5StampFly**. The PID and all its gains are the original ones.
 
 - **Fixes:** the height sensor answered late, turns were read 16% short, a landing could cut the motors in mid-air.
 - **Flight:** the up/down buttons set the climb speed directly, the nose holds its direction, height is kept over furniture,
   and take-off no longer overshoots.
-- **New:** phone app over Bluetooth, failsafes and a front obstacle stop, a flight recorder, updates over WiFi, and the pilot network.
+- **New:** position hold with the floor movement sensor, phone app over Bluetooth, failsafes and a front obstacle stop, a flight recorder, updates over WiFi, and the pilot network.
 
 Settings and reasons: [docs/tuned-pid.md](docs/tuned-pid.md). Every firmware change: [firmware/README.md](firmware/README.md).
 
@@ -62,7 +72,9 @@ Props off for first tests, then a short tether. The app's Kill button cuts the m
 the app's heartbeat stops, the battery is low, or it flies too high, and cuts the motors past 60° of tilt.
 
 ## Credits
-Firmware based on [m5stack/M5StampFly](https://github.com/m5stack/M5StampFly) (MIT, Kouhei Ito and M5Stack).
+Firmware based on [m5stack/M5StampFly](https://github.com/m5stack/M5StampFly) (MIT, Kouhei Ito and M5Stack). Floor sensor axes
+and method from [hybridgroup/tinyflight](https://github.com/hybridgroup/tinyflight) (Apache 2.0), its register setup from the
+[Bitcraze PMW3901 driver](https://github.com/bitcraze/Bitcraze_PMW3901) (MIT).
 
 ## License
 

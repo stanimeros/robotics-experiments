@@ -45,7 +45,7 @@ COLUMNS = ["t", "mode", "link", "undervolt", "roll", "pitch", "yaw", "p", "q", "
            "m_fr", "m_fl", "m_rr", "m_rl", "stick_x", "stick_y", "stick_z", "stick_r",
            "ax", "ay", "az", "baro_pa", "baro_c", "baro_alt_m", "below_mm", "front_mm", "nn_t", "nn_r", "nn_p", "nn_y",
            "nn_ok", "nn_us", "loop_max_us", "nn_on", "vz",
-           "flow_dx", "flow_dy", "flow_roll", "flow_pitch", "flow_vx", "flow_vy", "flow_q", "flow_n", "flow_good"]
+           "flow_dx", "flow_dy", "flow_roll", "flow_pitch", "flow_vx", "flow_vy", "flow_q", "flow_n", "flow_good", "hold"]
 
 
 def unpack(data: bytes) -> tuple[list, int]:
@@ -104,7 +104,7 @@ def decode(raw: bytes, stem: pathlib.Path) -> str:
                         ax / 1000, ay / 1000, az / 1000, pa or "", baro_c / 100,
                         f"{44330 * (1 - (pa / p0) ** 0.1903):.3f}" if pa else "", below_mm, front_mm,
                         *[x / 100 for x in nn], (fl >> 2) & 1, nn_us, loop_us, (fl >> 3) & 1, vz / 1000,
-                        fdx, fdy, fr_ / 10000, fp_ / 10000, fvx / 1000, fvy / 1000, fq, fn & 127, fn >> 7])
+                        fdx, fdy, fr_ / 10000, fp_ / 10000, fvx / 1000, fvy / 1000, fq, fn & 127, fn >> 7, (fl >> 4) & 1])
     events = raw[DATA_AT + data_len:][:ev_len].decode("utf-8", "replace")
     # Event lines carry the drone's millis(); make them relative to the first sample like the CSV
     lines = []

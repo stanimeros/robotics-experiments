@@ -3,14 +3,15 @@
 The drone side of the project: flight control (the PID chain, or the pilot network), the BLE link to
 the app, failsafes, and the black box flight recorder that everything in `../nn/` is calibrated on.
 
-**Hardware:** M5Stamp Fly v1.1 (ESP32-S3, IMU, barometer, ToF distance sensors facing down and forward, 300mAh LiPo; a PMW3901 floor sensor according to M5Stack's pin map, read and recorded from 0.9.9 but not steering yet, so no position hold). iPhone with the app in `app/`.
+**Hardware:** M5Stamp Fly v1.1 (ESP32-S3, IMU, barometer, ToF distance sensors facing down and forward, 300mAh LiPo; a PMW3901 floor sensor according to M5Stack's pin map, used for position hold from 0.10.0). iPhone with the app in `app/`.
 
 ## What changed from the stock firmware
 Based on [m5stack/M5StampFly](https://github.com/m5stack/M5StampFly) (MIT, original authors Kouhei Ito and M5Stack).
 
 - `src/rc.cpp`: the ESP-NOW joystick link is replaced by BLE using the [RoboLink protocol](../docs/robolink-protocol.md).
 - `src/mission.cpp` (new): the hop mission and failsafes; sticks and the obstacle stop also work while landing.
-- `src/flow.cpp` (new): the PMW3901 floor sensor: speed over the floor, shown and recorded, not steering yet.
+- `src/flow.cpp` (new): the PMW3901 floor sensor: speed over the floor.
+- `src/poshold.cpp` (new, 0.10.0): position hold with the sticks centred. Switches itself off for the flight if the drone speeds up instead of stopping.
 - `src/blackbox.cpp` (new): flight recorder (25 Hz, plus one 2 s fast tilt burst per flight), packed and written to flash during the flight (`src/bb_codec.hpp`), pulled over WiFi.
 - `src/sensor.cpp`: the attitude filter gets the real time step (it assumed 400 Hz, so every turn read 16% short).
 - `src/nn_pilot.cpp` (new): the pilot network. Flies when chosen in the app (PID at power-on), otherwise only recorded.

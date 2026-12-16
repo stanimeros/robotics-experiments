@@ -95,6 +95,7 @@ extern volatile float Az_bias;
 extern Alt_kalman EstimatedAltitude;
 extern volatile int16_t RawRangeFront;
 extern volatile int16_t RangeFront;
+extern volatile float Roll_rate_offset, Pitch_rate_offset, Yaw_rate_offset;  // gyro zero, rad/s
 extern volatile uint32_t Front_ms;  // millis() of the last front reading
 extern volatile int16_t Front_mm;
 extern volatile float Trim_roll, Trim_pitch;

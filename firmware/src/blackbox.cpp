@@ -26,6 +26,7 @@
 #include "sensor.hpp"
 #include "baro.hpp"
 #include "flow.hpp"
+#include "poshold.hpp"
 #include "nn_pilot.hpp"
 #include "bb_codec.hpp"
 #include "mission.hpp"
@@ -49,7 +50,7 @@
 struct __attribute__((packed)) Sample {
     uint32_t t_ms;
     uint8_t mode;
-    uint8_t flags;                  // bit0: phone link ok, bit1: under-voltage, bit2: pilot network self-test ok
+    uint8_t flags;                  // bit0: phone link ok, bit1: under-voltage, bit2: pilot network self-test ok, bit3: it flies, bit4: position hold steers
     int16_t roll, pitch, yaw;       // deg * 100
     int16_t p, q, r;                // body rates, deg/s * 10
     int16_t alt_mm, ref_mm;         // altitude estimate and target
@@ -175,7 +176,7 @@ void blackbox_sample(void) {
     Sample &s = Ring[Head % Ring_cap];
     s.t_ms    = millis();
     s.mode    = Mode;
-    s.flags   = (rc_isconnected() ? 1 : 0) | (Under_voltage_flag ? 2 : 0) | (Nn_ok ? 4 : 0) | (Nn_active ? 8 : 0);
+    s.flags   = (rc_isconnected() ? 1 : 0) | (Under_voltage_flag ? 2 : 0) | (Nn_ok ? 4 : 0) | (Nn_active ? 8 : 0) | (Holding ? 16 : 0);
     s.roll    = clamp16(Roll_angle * RAD_TO_DEG * 100.0f);
     s.pitch   = clamp16(Pitch_angle * RAD_TO_DEG * 100.0f);
     s.yaw     = clamp16(Yaw_angle * RAD_TO_DEG * 100.0f);

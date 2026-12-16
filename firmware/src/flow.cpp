@@ -22,6 +22,8 @@
 
 volatile bool Flow_ok = false, Flow_good = false;
 volatile float Flow_vx = 0.0f, Flow_vy = 0.0f, Flow_x = 0.0f, Flow_y = 0.0f;
+volatile float Flow_raw_vx = 0.0f, Flow_raw_vy = 0.0f;
+volatile uint32_t Flow_seq = 0;
 volatile uint8_t Flow_quality = 0;
 
 static spi_device_handle_t Dev = nullptr;
@@ -158,6 +160,9 @@ void flow_update(float roll_rate, float pitch_rate, float dt) {
     const float k   = s < 0.1f ? s / (FLOW_SMOOTH_S + s) : 1.0f;
     Flow_vx         = Flow_vx + k * ((Flow_good ? mx / s : 0.0f) - Flow_vx);
     Flow_vy         = Flow_vy + k * ((Flow_good ? my / s : 0.0f) - Flow_vy);
+    Flow_raw_vx = Flow_good ? mx / s : 0.0f;
+    Flow_raw_vy = Flow_good ? my / s : 0.0f;
+    Flow_seq    = Flow_seq + 1;
     if (Flow_good) {
         Flow_x = Flow_x + mx;
         Flow_y = Flow_y + my;

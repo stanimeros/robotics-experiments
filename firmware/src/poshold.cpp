@@ -1,0 +1,102 @@
+// See poshold.hpp. Position error -> wanted speed -> wanted acceleration -> tilt, in body axes (forward, right).
+// Gains from 300 simulated drones (motor lag, sensor lag, scale error, air): wanders ~0.15 m where it drifted ~4 m.
+#include "poshold.hpp"
+#include <Arduino.h>
+#include "flight_control.hpp"
+#include "flow.hpp"
+#include "nn_pilot.hpp"
+#include "rc.hpp"
+#include "sensor.hpp"
+
+#define HOLD_P        1.0f   // m/s wanted per m off
+#define HOLD_SPEED    0.3f   // at most, on the way back
+#define HOLD_V        1.8f   // m/s2 per m/s of speed error
+#define HOLD_I        0.5f   // m/s2 per m/s of speed error, per s: learns the level error and a steady draught
+#define HOLD_I_MAX    0.35f  // m/s2, about 2 deg
+#define HOLD_TILT     0.105f // rad, 6 deg
+#define HOLD_REACH    0.5f   // m: further off than this counts as this
+#define HOLD_SET      0.1f   // m/s: slower than this after braking, the spot is here
+#define HOLD_BLIND_MS 300    // no usable reading for this long: no view
+#define HOLD_MIN_M    0.12f
+#define STICK_RAD     0.628f // tilt at 1 Stick unit (flight_control.cpp: 0.5 * PI * 0.4)
+// Something is wrong (a sensor that reads backwards speeds it up): moving this fast long after the sticks were let go
+#define FAULT_SPEED   0.6f
+#define FAULT_AFTER_S 1.0f
+#define FAULT_FOR_S   0.4f
+
+volatile bool Holding = false;
+
+static float Err[2], Vel[2], Int[2];  // forward, right
+static bool Set = false, Fault = false;
+static float Centred_s = 0.0f, Fast_s = 0.0f;
+
+void poshold_start(void) {
+    for (int k = 0; k < 2; k++) Err[k] = Vel[k] = Int[k] = 0.0f;
+    Set = Fault = false;
+    Centred_s = Fast_s = 0.0f;
+}
+
+void poshold_blocked(void) {
+    if (Err[0] > 0) Err[0] = 0.0f;
+}
+
+static void turn(float *v, float a) {  // the drone turned right by a: the same arrow seen from the new heading
+    const float x = v[0];
+    v[0] += a * v[1];
+    v[1] -= a * x;
+}
+
+void poshold_update(float dt) {
+    static uint32_t seq = 0, good_ms = 0;
+    Holding = false;
+    const bool pushed = Stick_input[0] != 0 || Stick_input[1] != 0;
+    if (!pushed) Stick[ELEVATOR] = Stick[AILERON] = 0;  // or the last correction would stay when the hold lets go
+    if (!Flow_ok || (Mode != FLIGHT_MODE && Mode != AUTO_LANDING_MODE)) return;
+    dt = constrain(dt, 0.0f, 0.03f);
+
+    // Speed: from the tilt, corrected by each floor reading
+    const float push[2] = {-sinf(Pitch_angle), sinf(Roll_angle)};
+    const float a       = Yaw_rate * dt;
+    turn(Err, a), turn(Vel, a), turn(Int, a);
+    for (int k = 0; k < 2; k++) Vel[k] += 0.8f * 9.81f * push[k] * dt;
+    if (Flow_seq != seq) {
+        seq = Flow_seq;
+        if (Flow_good) {
+            good_ms = millis();
+            Vel[0] += 0.2f * (Flow_raw_vx - Vel[0]);
+            Vel[1] += 0.2f * (Flow_raw_vy - Vel[1]);
+        }
+    }
+    const bool view = millis() - good_ms < HOLD_BLIND_MS;
+    if (!view)
+        for (int k = 0; k < 2; k++) Vel[k] -= Vel[k] * fminf(dt * 2.0f, 1.0f);
+
+    Centred_s         = pushed ? 0.0f : Centred_s + dt;
+    if (pushed || !view || Clearance < HOLD_MIN_M) {
+        Set    = false;
+        Err[0] = Err[1] = 0.0f;
+    }
+    if (pushed || Fault || Nn_active || Clearance < HOLD_MIN_M) return;
+
+    float acc[2] = {Int[0], Int[1]};  // no view: only what it learned about being level
+    if (view) {
+        const float speed = hypotf(Vel[0], Vel[1]);
+        Fast_s            = speed > FAULT_SPEED && Centred_s > FAULT_AFTER_S ? Fast_s + dt : 0.0f;
+        if (Fast_s > FAULT_FOR_S) {
+            Fault = true;
+            link_log('E', "position hold off for this flight: moving %.1f m/s with the sticks centred", speed);
+            return;
+        }
+        if (!Set && speed < HOLD_SET) Set = true;
+        for (int k = 0; k < 2; k++) {
+            if (Set) Err[k] = constrain(Err[k] - Vel[k] * dt, -HOLD_REACH, HOLD_REACH);
+            const float e = constrain(HOLD_P * Err[k], -HOLD_SPEED, HOLD_SPEED) - Vel[k];
+            Int[k]        = constrain(Int[k] + HOLD_I * e * dt, -HOLD_I_MAX, HOLD_I_MAX);
+            acc[k]        = HOLD_V * e + Int[k];
+        }
+        Holding = true;
+    }
+    const float f   = constrain(acc[0] / 9.81f, -HOLD_TILT, HOLD_TILT), r = constrain(acc[1] / 9.81f, -HOLD_TILT, HOLD_TILT);
+    Stick[ELEVATOR] = STICK_PITCH_SIGN * f / STICK_RAD;
+    Stick[AILERON]  = STICK_ROLL_SIGN * r / STICK_RAD;
+}
