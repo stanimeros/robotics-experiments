@@ -1,0 +1,20 @@
+# calib.expect — P2-3 boot-calibration contrast gate (calibration ON, default).
+# Asserts the boot calibration MEASURED and APPLIED the injected raw bias, then flew an
+# ALTITUDE_HOLD hover with the ESKF attitude bounded. The "without calibration" half is
+# demonstrated by re-running with SILS_EMU_NO_CALIB=1 (see calib.scn) — not gated here.
+# 校正 ON（既定）の対照判定。起動校正が注入した生バイアスを測定・適用し、ALT_HOLD
+# ホバーを ESKF 姿勢有界で飛んだことを検証する。「校正なし」側は SILS_EMU_NO_CALIB=1 の
+# 再実行で実証（ここでは判定しない）。
+#
+# calib passes deterministically (att_rmse 0.55 deg, tilt_max 1.33 deg): the injected IMU bias does not
+# excite a takeoff self-oscillation (0.6-0.7 Hz, near the real-hardware ACRO ~0.9 Hz limit-cycle band).
+# calib は決定的に通る（att_rmse 0.55 deg・tilt_max 1.33 deg）: 注入した IMU バイアスは離陸時の
+# 自励振動（0.6-0.7 Hz、実機 ACRO の ~0.9 Hz リミットサイクル帯の近く）を起こさない。
+exit 0
+log_contains any "ARM accepted"                       # G1: IDLE_GROUND → ARMED_GROUND
+log_contains any "Takeoff complete"                   # G1: TAKEOFF → FLYING
+log_contains any "Boot calibration applied"           # the calibration measured + seeded the injected bias
+log_contains any "Mode change: STABILIZE → ALT_HOLD"  # in-flight ALTITUDE_HOLD engage
+log_contains any "DISARM accepted"                    # FLYING → IDLE_GROUND
+metric att_rmse < 0.08727 in 10.0 18.0  # 5.0 deg  # G2: with calibration, ESKF attitude tracks truth (bias removed)
+metric tilt_max < 0.3142 in 10.0 18.0  # 18.0 deg  # G3: attitude bounded (no tumble)

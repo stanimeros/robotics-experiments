@@ -1,0 +1,55 @@
+# pos_yaw.scn — POSITION_HOLD at a NON-ZERO heading (vehicle, Layer 4, P8)
+# 非ゼロ機首方位での位置保持（vehicle, Layer 4, P8）
+#
+# Layer-4 test #4 of 4 (roll → pitch → diagonal → YAW). pos_roll/pitch/flight all keep
+# yaw ≈ 0, so a body-axis disturbance maps to a single world axis. Here we first ROTATE
+# the heading (~yaw step before the disturbance), THEN apply a roll-right step. At a
+# rotated heading the body-y drift projects onto BOTH world axes, so this verifies the
+# position cascade's body↔NED yaw transform (pid_controller computePositionHold) — a
+# wrong yaw rotation would hold along the wrong axis or diverge.
+# Layer-4 テスト 4/4（ロール→ピッチ→斜め→ヨー）。pos_roll/pitch/flight は yaw≈0 ゆえ
+# body 軸の擾乱は単一世界軸に対応する。本シナリオは先に機首方位を回し（擾乱前にヨーステップ）
+# その後ロール右ステップを与える。回った機首では body-y ドリフトが両世界軸に投影されるので、
+# 位置カスケードの body↔NED ヨー変換（pid_controller computePositionHold）を検証する ―
+# ヨー変換が誤っていれば誤った軸で保持するか発散する。
+#
+# Sticks: raw 12-bit ADC, centre 2048. yaw > 2048 commands a yaw RATE (heading rotates
+# while held). pos token (12th field) = 1 engages POSITION_HOLD (implies ALTITUDE_HOLD).
+# スティックは raw 12bit ADC（中央2048）。yaw>2048 はヨーレート指令（保持中に機首が回る）。
+# pos トークン(12列目)=1 で POS_HOLD（ALT_HOLD 含む）。
+#
+#  <t>  ch  <thr> <roll> <pitch> <yaw> <arm> <hold_ms> <rate_hz> <alt> <acro> <pos>
+   0    rc   2048  2048   2048    2048  0     4000      50                       # A: disarmed 4 s → IDLE_GROUND
+   +    rc   2048  2048   2048    2048  1     1000      50                       # B: ARM, idle 1 s
+   +    rc   3171  2048   2048    2048  1     2000      50                       # C: STABILIZE take-off, climb ~2 s (throttle raw 3171: a little above the open-loop hover raw 3088, SILS sweep at 3.87 V; same value as stab_flight.scn) / スロットル raw 3171 は開ループのホバー raw 3088（SILS 掃引、3.87 V）より少し上。stab_flight.scn と同値
+   +    rc   3108  2048   2048    2700  1     1500      50                       # C1: YAW-rotate the heading 1.5 s (yaw-rate command) (throttle raw 3108, same basis as C) / スロットル raw 3108（根拠は C と同じ）
+   +    rc   3108  2600   2048    2048  1     600       50                       # C2: ROLL-right step (~+8°) 0.6 s at the rotated heading (throttle raw 3108, same basis as C) / スロットル raw 3108（根拠は C と同じ）
+   +    rc   2048  2048   2048    2048  1     13000     50        0     0     1  # D: POS_HOLD (pos=1) — arrest drift + hold 13 s
+   +      rc    2048 2048 2048 2048  0     200       50              # release ARM button / ボタン離し
+   +      rc    2048 2048 2048 2048  1     200       50              # press again → DISARM (toggle) / 再押下=DISARM
+   +      rc    2048 2048 2048 2048  0     600       50              # settle disarmed / disarm 後整定
+#
+# KNOWN OPEN ISSUE (XFAIL, see pos_yaw.expect; observed on the ODE plant, hover duty ~0.745): the C1 YAW-rotate stick (raw yaw=2700, still
+# in STABILIZE, before POS_HOLD engages) makes m1/m3 pin to duty=1.0 within ~0.3 s of the
+# step and never recover, driving a sustained, uncorrected yaw rate (~0.9-1.0 rad/s --
+# the heading just keeps spinning, not "rotates then holds"). The craft loses altitude
+# and hits the ground at t~18.7 s (impact failsafe -> emergency DISARM, NOT the scripted
+# end-of-flight DISARM -- hence log_contains "DISARM accepted" and the order check both
+# FAIL, plus duty_max=1.0). Same root cause as yaw_hold: the plant's
+# high (~0.745) required base duty leaves too little differential headroom for the
+# yaw-rate PID (config::rate_yaw_max_torque=1.83e-3 Nm) to null this commanded rate
+# before hitting the physical duty=1.0 ceiling on two motors. This is a genuine
+# control-authority shortfall, not a scenario-calibration artifact: no
+# .expect window/threshold change can turn an actual ground impact into a pass. It needs a
+# firmware-side look (yaw-rate PID / mixer differential headroom under this base duty).
+# 既知の未解決事項（XFAIL、pos_yaw.expect 参照。ODE プラント、ホバー duty 約0.745 で観測）: C1 のヨー回転スティック（raw yaw=2700、POS_HOLD
+# 係合前の STABILIZE 中）で m1/m3 がステップ後約0.3秒で duty=1.0 に張り付き、以後回復せず、
+# 持続的で補正されないヨーレート（約0.9~1.0rad/s、「回転して保持」ではなく回り続ける）を
+# 生む。機体は高度を失い t≈18.7s で地面に衝突（衝撃フェイルセーフ→緊急DISARM。台本末尾の
+# 意図した DISARM ではないため log_contains "DISARM accepted" と order チェックの両方が
+# FAIL、加えて duty_max=1.0）。yaw_hold と同根: プラントの高い（約0.745）
+# 基準 duty の上に、ヨーレート PID（config::rate_yaw_max_torque=1.83e-3 Nm）がこの指令
+# レートを打ち消すための差動余裕が2モータの物理上限 duty=1.0 に対して不足している。
+# 制御権限の不足そのものであり、シナリオ較正の産物ではない。地面衝突を .expect の窓/閾値変更で
+# 「合格」にはできない。ファーム側（この基準 duty 下でのヨーレート PID/ミキサ差動余裕）の
+# 検討が必要。

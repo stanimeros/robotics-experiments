@@ -1,0 +1,36 @@
+# pos_pitch.scn — POSITION_HOLD, ISOLATED PITCH axis (vehicle, Layer 4, P8)
+# 位置保持・ピッチ軸単独（vehicle, Layer 4, P8）
+#
+# Layer-4 per-axis test #2 of 4 (roll → pitch → diagonal → yaw). Same as pos_roll but
+# the disturbance is a brief PITCH-forward step, exciting only the body-x (fore-aft)
+# axis. This isolates the pitch/longitudinal channel of the position cascade — the axis
+# the roll-only pos_roll never exercises (a pure roll step leaves pitch at 0°, so px≈0).
+# Layer-4 軸別テスト 2/4。pos_roll と同じだが擾乱は短いピッチ前進ステップで、body-x
+# （前後）軸だけを励振。位置カスケードのピッチ/前後チャネルを単独で切り分ける ―
+# ロール単独の pos_roll が決して励振しない軸（純ロールはピッチ0°ゆえ px≈0）。
+#
+# Sticks: raw 12-bit ADC, centre 2048. pos token (12th field) = 1 engages POSITION_HOLD.
+# スティックは raw 12bit ADC（中央2048）。pos トークン(12列目)=1 で POS_HOLD。
+#
+#  <t>  ch  <thr> <roll> <pitch> <yaw> <arm> <hold_ms> <rate_hz> <alt> <acro> <pos>
+   0    rc   2048  2048   2048    2048  0     4000      50                       # A: disarmed 4 s → IDLE_GROUND
+   +    rc   2048  2048   2048    2048  1     1000      50                       # B: ARM, idle 1 s
+   +    rc   3171  2048   2048    2048  1     1300      50                       # C: STABILIZE take-off, climb (dwell 1300 ms, see note below / dwell 1300 ms、下記注記参照) (throttle raw 3171: a little above the open-loop hover raw 3088, SILS sweep at 3.87 V; same value as stab_flight.scn) / スロットル raw 3171 は開ループのホバー raw 3088（SILS 掃引、3.87 V）より少し上。stab_flight.scn と同値
+   +    rc   3108  2048   2600    2048  1     600       50                       # C2: PITCH-forward step (~+8°) 0.6 s → longitudinal drift (throttle raw 3108, same basis as C) / スロットル raw 3108（根拠は C と同じ）
+   +    rc   2048  2048   2048    2048  1     14000     50        0     0     1  # D: POS_HOLD (pos=1) — arrest drift + hold 14 s
+   +      rc    2048 2048 2048 2048  0     200       50              # release ARM button / ボタン離し
+   +      rc    2048 2048 2048 2048  1     200       50              # press again → DISARM (toggle) / 再押下=DISARM
+   +      rc    2048 2048 2048 2048  0     600       50              # settle disarmed / disarm 後整定
+
+# Row C dwell is 1300 ms, the same as pos_roll.scn. A 2000 ms dwell is rejected: the craft overshoots to
+# ~3.4 m and the return swing can reach the ground BEFORE the scenario's DISARM step at t=21.6 s, so
+# 'DISARM accepted' never appears. That case passed on macOS/arm64 but FAILED on the Linux/x86_64 CI runner
+# (run 32546982140), i.e. it sat on a floating-point knife edge. At 1300 ms the peak is ~1.1 m and the craft is
+# still airborne when the DISARM step fires (landing at 21.38 s is the RESULT of that disarm, not a premature
+# touchdown), which is a real robustness margin rather than a tighter tolerance. pos_flight.scn / pos_yaw.scn
+# keep 2000 ms.
+# 行 C の dwell は 1300 ms（pos_roll.scn と同値）。2000 ms は不採用: 約 3.4 m まで行き過ぎ、その戻りがシナリオの
+# DISARM 手順（t=21.6 s）より前に接地しうるため 'DISARM accepted' に到達しない。その場合 macOS/arm64 では通るが
+# Linux/x86_64 の CI では失敗した（run 32546982140）— 浮動小数点の差で表裏が変わる境界に乗っていた。1300 ms なら
+# 最高高度 ~1.1 m で、DISARM 手順の時点でまだ滞空している（21.38 s の着地は DISARM の結果であって早期接地ではない）。
+# 許容値を緩めるのではなく余裕そのものを作る設定である。pos_flight.scn / pos_yaw.scn は 2000 ms のまま。

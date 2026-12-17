@@ -1,0 +1,36 @@
+# pos_flight.scn — POSITION_HOLD, COMBINED diagonal (vehicle, Layer 4, P8 capstone)
+# 位置保持・複合（斜め）（vehicle, Layer 4, P8 キャップストーン）
+#
+# Layer-4 capstone test #3 of 4 (roll → pitch → DIAGONAL → yaw). After the per-axis
+# pos_roll / pos_pitch isolate each channel, this exercises BOTH at once: a simultaneous
+# roll-right + pitch-forward step drives the craft diagonally (both body-x and body-y,
+# hence both world horizontal axes). Verifies the position cascade arrests a 2-axis
+# drift and holds — the realistic "all together" case.
+# Layer-4 キャップストーン 3/4（ロール→ピッチ→斜め→ヨー）。軸別の pos_roll/pos_pitch が
+# 各チャネルを切り分けた後、本シナリオは両方を同時に励振：ロール右＋ピッチ前進の同時
+# ステップで斜め方向（body-x と body-y、ゆえ両世界水平軸）へドリフトさせる。位置カスケードが
+# 2軸ドリフトを止めて保持できるかを検証する ― 現実的な「全部まとめて」のケース。
+#
+# Sticks: raw 12-bit ADC, centre 2048. pos token (12th field) = 1 engages POSITION_HOLD
+# (implies ALTITUDE_HOLD). roll/pitch are OVERRIDDEN by the cascade once POS_HOLD engages.
+# スティックは raw 12bit ADC（中央2048）。pos トークン(12列目)=1 で POS_HOLD（ALT_HOLD 含む）。
+# POS_HOLD 係合後は roll/pitch をカスケードが上書き。
+#
+#  <t>  ch  <thr> <roll> <pitch> <yaw> <arm> <hold_ms> <rate_hz> <alt> <acro> <pos>
+   0    rc   2048  2048   2048    2048  0     4000      50                       # A: disarmed 4 s → IDLE_GROUND
+   +    rc   2048  2048   2048    2048  1     1000      50                       # B: ARM, idle 1 s
+   +    rc   3171  2048   2048    2048  1     2000      50                       # C: STABILIZE take-off, climb ~2 s (throttle raw 3171: a little above the open-loop hover raw 3088, SILS sweep at 3.87 V; same value as stab_flight.scn) / スロットル raw 3171 は開ループのホバー raw 3088（SILS 掃引、3.87 V）より少し上。stab_flight.scn と同値
+   +    rc   3108  2600   2600    2048  1     600       50                       # C2: DIAGONAL step (roll-right + pitch-fwd ~+8°) 0.6 s → 2-axis drift (throttle raw 3108, same basis as C) / スロットル raw 3108（根拠は C と同じ）
+   +    rc   2048  2048   2048    2048  1     14000     50        0     0     1  # D: POS_HOLD (pos=1) — arrest 2-axis drift + hold 14 s
+   +      rc    2048 2048 2048 2048  0     200       50              # release ARM button / ボタン離し
+   +      rc    2048 2048 2048 2048  1     200       50              # press again → DISARM (toggle) / 再押下=DISARM
+   +      rc    2048 2048 2048 2048  0     600       50              # settle disarmed / disarm 後整定
+#
+# Why this scenario is demanding: the SIMULTANEOUS roll+pitch step C2 (still in STABILIZE, before POS_HOLD engages)
+# asks for the vector-sum attitude correction, about sqrt2 x the single-axis demand of pos_roll/pos_pitch. That needs
+# more differential duty than a single-axis step, so the base duty left for differential authority decides the result:
+# with the current plant (lower hover duty) duty_max stays below the 0.9 bound (see pos_flight.expect).
+# このシナリオが厳しい理由: C2 のロール+ピッチ同時ステップ（POS_HOLD 係合前、STABILIZE 中）は、単独軸の
+# pos_roll/pos_pitch の約√2 倍のベクトル和の姿勢補正を要求する。単独軸より多くの差動 duty が要るため、
+# 差動に回せる基準 duty の余裕が結果を左右する。現在のプラント（ホバー duty が低い）では duty_max が
+# 上限 0.9 を下回る（pos_flight.expect 参照）。
