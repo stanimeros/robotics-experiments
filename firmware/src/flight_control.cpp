@@ -236,6 +236,8 @@ void rate_control(void);
 void output_data(void);
 void output_sensor_raw_data(void);
 void motor_stop(void);
+volatile int8_t Motor_test = -1;     // motor under bench test (0 FR, 1 FL, 2 RR, 3 RL), -1 none
+volatile float Motor_test_duty = 0;
 uint8_t judge_mode_change(void);
 uint8_t get_arming_button(void);
 uint8_t get_flip_button(void);
@@ -397,6 +399,13 @@ void loop_400Hz(void) {
 
         // Parking
         motor_stop();
+        if (Motor_test >= 0) {  // bench test, props off (WiFi CLI `motors`): one motor at a time
+            const float d = Motor_test_duty;
+            if (Motor_test == 0) set_duty_fr(d);
+            else if (Motor_test == 1) set_duty_fl(d);
+            else if (Motor_test == 2) set_duty_rr(d);
+            else set_duty_rl(d);
+        }
         OverG_flag = 0;
         Thrust0    = 0.0;
         Alt_flag   = 0;
@@ -411,6 +420,7 @@ void loop_400Hz(void) {
         Landing_state        = 0;
         Auto_takeoff_counter = 0;
         Thrust_filtered.reset();
+        EstimatedAltitude.reset();
         Duty_fr.reset();
         Duty_fl.reset();
         Duty_rr.reset();

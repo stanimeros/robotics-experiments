@@ -158,4 +158,7 @@ extern uint8_t Throttle_control_mode;
 
 extern uint8_t ahrs_reset_flag;
 extern uint8_t last_ahrs_reset_flag;
+extern volatile int8_t Motor_test;  // bench test of one motor while parked (wifi_cli.cpp `motors`)
+extern volatile float Motor_test_duty;
+
 #endif

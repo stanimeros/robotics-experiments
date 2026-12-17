@@ -30,9 +30,9 @@
 #include "tof.hpp"
 #include "flight_control.hpp"
 #include "rc.hpp"
-#include "alt_est.hpp"
 
 Madgwick Drone_ahrs;
+Alt_kalman EstimatedAltitude;
 
 INA3221 ina3221(INA3221_ADDR40_GND);  // Set I2C address to 0x40 (A0 pin -> GND)
 Filter acc_filter;
@@ -45,6 +45,7 @@ Filter raw_az_d_filter;
 Filter raw_gx_filter;
 Filter raw_gy_filter;
 Filter raw_gz_filter;
+Filter alt_filter;
 
 // Sensor data
 volatile float Roll_angle = 0.0f, Pitch_angle = 0.0f, Yaw_angle = 0.0f;
@@ -68,13 +69,38 @@ volatile float Altitude2       = 0.0f;
 volatile uint32_t Tof_last_ms   = 0;  // millis() of the last bottom ToF reading (failsafes: mission.cpp)
 volatile float Clearance       = 0.0f;  // real distance to whatever is below (m), furniture included
 
-// Height: tinyflight's Kalman filter (alt_est.hpp). The accelerometer predicts, the bottom ToF corrects (0.2 s late),
-// and when the ToF jumps more than the drone can have moved (a bed, a couch, a table edge) the floor reference moves
-// instead of the height. The barometer only counts while the ToF is out. Clearance stays the raw ToF.
-// Replaces our own furniture checks (firmware 0.6-0.11.2) and the stock Alt_kalman.
-// ToF 0.05 s late, not tinyflight's 0.2 s: 33 ms timing budget plus the read; 0.11.3 flights showed 0-80 ms
-static alt_est::Filter Alt_est([] { alt_est::Config c; c.RangeDelay = 0.05f; return c; }());
-static float Floor_m = 0.0f;  // ToF on the ground at takeoff: Altitude2 keeps reading like the ToF did
+// Height comes from the bottom ToF; the barometer confirms falls. The ToF measures the distance to
+// whatever is below, so flying onto a bed it reads 0.6 m "lower" and the drone climbed to make up for it.
+// The barometer cannot be the height itself (it sits in the prop wash: 0.2-0.9 m off, changing with
+// thrust, v3 flight 3), but over half a second while flying its changes are good (v3 flight 2: flat
+// while the ToF dropped 0.6 m onto the bed). So: if the ToF moved a lot in CHECK_WINDOW and the barometer
+// did not confirm it, the surface changed, not the drone: that part goes into Surface_offset_mm and the
+// height stays continuous (height above the takeoff floor). Clearance stays the raw ToF.
+#define BARO_M_PER_PA    0.085f  // 1 Pa = 8.5 cm near sea level
+#define CHECK_WINDOW     15      // ToF samples, ~0.5 s at 30 Hz
+#define CHECK_MIN_MM     250     // ToF must move at least this much in the window
+#define CHECK_UNCONF_MM  200     // and the barometer must disagree by this much
+                                // Replaying v3 flights 1-3 (3 bed crossings): 350/300 caught 3, no false;
+                                // 250/200 caught 3, 3 false (fast overshoots the barometer lags); 200/150: 13 false
+#define CHECK_SETTLE     105     // samples (~3.5 s) after the motors start: takeoff prop wash settled
+#define CHECK_MIN_RANGE  150     // below this: ground effect, landing, touchdown
+#define CHECK_FOLLOW     15      // after a catch, follow the rest of the edge for up to ~0.5 s (v3 flight 4:
+                                 // catching only part of each step left ~0.2 m per crossing, adding up to 0.5 m)
+// The barometer alone took real smooth sinks and climbs for steps (v10 flight 4 at 31.5 s: falling at 0.9 m/s, height
+// +0.26 m; flight 5 at 40.8 s: landing, +0.94 m, fell, 2 g cut; at 35.5 s: a climb, -0.35 m). So the accelerometer
+// must disagree too: the height it predicts over the window (speed at the start + the push since) is what the drone
+// really moved; a floor step moves the ToF without any push. Replayed on 25 flights: no catch while landing, the bed
+// crossings (v6 8, v7 1, v8 2) still caught.
+static float Imu_dv = 0.0f, Imu_dh = 0.0f, Imu_dt = 0.0f;  // since the last ToF sample: speed and height from the push
+// Furniture edges need a faster catch: low over a couch the ToF went 0.31 -> 0.69 m in one sample (v10 flights 6, 7),
+// the height estimate jumped 0.4 m up in 50 ms, long before the window above could see it, the PID cut the thrust
+// and the drone hit the couch (2 g cut). So each reading is also checked against the one before (across a few
+// 0 readings, which come right at an edge): a jump the accelerometer does not explain is the surface.
+// Unexplained jumps between readings: up to 116 mm in normal flights (v10 1-5), dozens over 150 over furniture.
+#define EDGE_MM          150     // unexplained jump between two readings
+#define EDGE_GAP         4       // 0 readings bridged (~130 ms; normal flights had up to 3 in a row)
+static int16_t Surface_offset_mm = 0;
+static float Baro_smooth_mm      = 0.0f;  // barometer height, smoothed (only changes are used)
 volatile float Alt_velocity    = 0.0f;
 volatile float Az              = 0.0;
 volatile float Az_bias         = 0.0;
@@ -83,6 +109,7 @@ int16_t deltaX, deltaY;
 volatile uint16_t Offset_counter = 0;
 
 volatile float Voltage;
+volatile float Current_a[3] = {0, 0, 0};  // power monitor channels 1-3, A (only during the bench motor test)
 float Acc_norm = 0.0f;
 // quat_t Quat;
 float Over_g = 0.0f, Over_rate = 0.0f;
@@ -187,6 +214,7 @@ void sensor_init() {
 
     raw_az_d_filter.set_parameter(0.1, 0.0025);  // alt158
     az_filter.set_parameter(0.1, 0.0025);        // alt158
+    alt_filter.set_parameter(0.005, 0.0025);
 }
 
 float sensor_read(void) {
@@ -200,6 +228,7 @@ float sensor_read(void) {
     static float alt_time          = 0.0f;
     static float sensor_time       = 0.0f;
     static float old_alt_time      = 0.0f;
+    static uint8_t first_flag      = 0;
     static uint8_t preMode         = 0;
     static uint8_t outlier_counter = 0;
     const uint8_t interval         = 400 / 30 + 1;
@@ -246,6 +275,7 @@ float sensor_read(void) {
 
     if ((Mode == PARKING_MODE) && (Mode != preMode))  // モードが遷移した時Static変数を初期化する。外れ値除去のバグ対策
     {
+        first_flag   = 0;
         old_range[0] = 0;
         old_range[1] = 0;
         old_range[2] = 0;
@@ -261,6 +291,7 @@ float sensor_read(void) {
         raw_gz_filter.reset();
 
         az_filter.reset();
+        alt_filter.reset();
 
         acc_filter.reset();
     }
@@ -294,14 +325,10 @@ float sensor_read(void) {
         // Get Altitude (30Hz)
         Az = az_filter.update(-Accel_z_d, sens_interval);
         {
-            const bool flying = Mode == FLIGHT_MODE || Mode == AUTO_LANDING_MODE;
-            // Parked: height zero. Carried by hand (tilted 54 deg on 0.11.3) the accel drifted it to -35 m
-            if (!flying) Alt_est.reset();
-            // On the ground (liftoff bumps swing the accel): parked, or not yet off the floor
-            Alt_est.set_on_ground(!flying || Clearance < Floor_m + 0.03f);
-            // Accel lightly smoothed (raw_az_filter, ~50 Hz; tinyflight uses 30 Hz). Not Az: its two 0.1 s filters made the
-            // climb speed 0.2 s late on 0.11.3 flights 2-4, climbing while it read sinking, and the hop overshot to 1 m
-            Alt_est.predict((Accel_z - Accel_z_offset) * 9.81f, sens_interval);  // NED: down positive
+            const float a = Az * 9.81f;  // m/s^2 up (Az: g, 0 hovering)
+            Imu_dh += Imu_dv * sens_interval + 0.5f * a * sens_interval * sens_interval;
+            Imu_dv += a * sens_interval;
+            Imu_dt += sens_interval;
         }
 
         if (dcnt > interval) {
@@ -354,10 +381,125 @@ float sensor_read(void) {
                     old_range[1]    = Range;
                 }
 
+                // Falls confirmed by the barometer (see CHECK_WINDOW)
                 {
-                    const float cos_tilt = cosf(Roll_angle) * cosf(Pitch_angle);
-                    if (Mode != FLIGHT_MODE && Mode != AUTO_LANDING_MODE && RawRange > 0) Floor_m = RawRange / 1000.0f * cos_tilt;
-                    Alt_est.update_range(RawRange / 1000.0f, cos_tilt);  // 0 (nothing in range) is no reading
+                    static int16_t tof[CHECK_WINDOW + 1];  // [0] newest
+                    static float baro[CHECK_WINDOW + 1];
+                    static float vk[CHECK_WINDOW + 1], dv[CHECK_WINDOW + 1], dh[CHECK_WINDOW + 1], dts[CHECK_WINDOW + 1];
+                    const float imu_dv = Imu_dv, imu_dh = Imu_dh, imu_dt = Imu_dt;  // the interval ending now
+                    Imu_dv = Imu_dh = Imu_dt = 0.0f;
+                    static uint8_t n           = 0;
+                    static uint16_t airborne_n = 0;
+                    static uint8_t follow      = 0;  // samples left following an edge
+                    static int16_t tof_d, off_a, off_d, prev;  // edge start offset; ToF and offset at the catch
+                    static uint8_t still = 0;
+                    static int16_t e_tof = 0;              // edge check: the last good reading,
+                    static float e_v = 0.0f, e_h = 0.0f;  // the speed then and the height moved since (accelerometer)
+                    static uint8_t e_gap = 0;
+                    static bool e_ok     = false;
+                    static uint16_t lost = 0;    // 0 readings in a row
+                    static int16_t h_was = 0;    // height (mm) at the last sample
+                    // Landing too: a ToF jump or dropout while landing made a hard landing (v3 flight 4)
+                    const bool airborne = (Mode == FLIGHT_MODE || Mode == AUTO_LANDING_MODE) && baro_ok();
+                    if (RawRange > 0) {
+                        if (airborne && lost > EDGE_GAP) {
+                            // The floor is back in range: where it went meanwhile is unknown, so the height goes on from
+                            // the last one instead of jumping (a jump reads as a fast climb or fall)
+                            Surface_offset_mm = constrain(h_was - Range, -1500, 1500);
+                            follow = 0, n = 0, e_ok = false;
+                        }
+                        lost = 0;
+                    } else if (lost < 0xFFFF)
+                        lost++;
+                    if (!airborne) {
+                        Surface_offset_mm = 0;
+                        n                 = 0;
+                        airborne_n        = 0;
+                        follow            = 0;
+                        e_ok              = false;
+                    } else if (follow > 0) {
+                        // ready for the next edge the moment this one is done (v10 flight 6: couch, then off it 0.8 s later)
+                        if (RawRange > 20) e_tof = Range, e_v = Alt_velocity, e_h = 0.0f, e_gap = 0, e_ok = Range >= CHECK_MIN_RANGE;
+                        else e_h += e_v * imu_dt + imu_dh, e_v += imu_dv, e_gap++;
+                        // The rest of the edge: the drone holds its height now (the estimate did not jump), so
+                        // what the ToF still slides is the surface. ToF only: the barometer's prop-wash error
+                        // moves with the motors right at the edge. Ends once the ToF settles.
+                        follow--;
+                        if (Range >= CHECK_MIN_RANGE) {
+                            still             = abs(Range - prev) < 20 ? still + 1 : 0;
+                            prev              = Range;
+                            Surface_offset_mm = constrain(off_d - (Range - tof_d), -1000, 1000);
+                        }
+                        if (still >= 3) follow = 0;
+                        if (follow == 0) {
+                            link_log('I', "surface below changed: %+.2f m, height kept",
+                                     (Surface_offset_mm - off_a) / 1000.0f);
+                            n = 0;
+                        }
+                    } else {
+                        if (airborne_n < 0xFFFF) airborne_n++;
+                        for (int i = CHECK_WINDOW; i > 0; i--) {
+                            tof[i]  = tof[i - 1];
+                            baro[i] = baro[i - 1];
+                            vk[i]   = vk[i - 1];
+                            dv[i]   = dv[i - 1];
+                            dh[i]   = dh[i - 1];
+                            dts[i]  = dts[i - 1];
+                        }
+                        tof[0]  = Range;
+                        baro[0] = Baro_smooth_mm;
+                        vk[0]   = Alt_velocity;
+                        dv[0] = imu_dv, dh[0] = imu_dh, dts[0] = imu_dt;
+                        if (Range < CHECK_MIN_RANGE) n = 0;  // near the ground: start over
+                        if (n < CHECK_WINDOW + 1) n++;
+                        // The edge check (EDGE_MM)
+                        e_h += e_v * imu_dt + imu_dh;
+                        e_v += imu_dv;
+                        bool edge = false;
+                        if (RawRange > 20 && Range >= CHECK_MIN_RANGE) {
+                            const float jump = (float)(Range - e_tof) - e_h * 1000.0f;  // mm the drone did not move
+                            if (e_ok && airborne_n > CHECK_SETTLE && fabsf(jump) > EDGE_MM) {
+                                off_a             = Surface_offset_mm;
+                                Surface_offset_mm = constrain(off_a - (int)jump, -1000, 1000);
+                                edge              = true;
+                            }
+                            e_tof = Range, e_v = Alt_velocity, e_h = 0.0f, e_gap = 0, e_ok = true;
+                        } else if (++e_gap > EDGE_GAP || Range < CHECK_MIN_RANGE) {
+                            e_ok = false;
+                            n    = 0;  // out of range: the window would span it
+                        }
+                        if (edge) {
+                            off_d  = Surface_offset_mm;
+                            tof_d  = Range;
+                            prev   = Range;
+                            still  = 0;
+                            follow = CHECK_FOLLOW;
+                        } else if (airborne_n > CHECK_SETTLE && n > CHECK_WINDOW) {
+                            const float d_tof  = (float)(tof[0] - tof[CHECK_WINDOW]);
+                            const float d_baro = baro[0] - baro[CHECK_WINDOW];
+                            const float unconf = d_tof - d_baro;
+                            float v = vk[CHECK_WINDOW], d_imu = 0.0f;  // m, from the speed at the window's start
+                            for (int i = CHECK_WINDOW - 1; i >= 0; i--) {
+                                d_imu += v * dts[i] + dh[i];
+                                v += dv[i];
+                            }
+                            d_imu *= 1000.0f;
+                            const bool imu_disagrees =
+                                fabsf(d_tof - d_imu) > CHECK_UNCONF_MM && fabsf(d_imu) < 0.5f * fabsf(d_tof);
+                            if (fabsf(d_tof) > CHECK_MIN_MM && fabsf(unconf) > CHECK_UNCONF_MM &&
+                                fabsf(d_baro) < 0.5f * fabsf(d_tof) && imu_disagrees) {
+                                // From the start of the window: the whole edge so far, then follow the rest
+                                off_a             = Surface_offset_mm;
+                                Surface_offset_mm = constrain(off_a - (int)unconf, -1000, 1000);
+                                off_d             = Surface_offset_mm;
+                                tof_d             = Range;
+                                prev              = Range;
+                                still             = 0;
+                                follow            = CHECK_FOLLOW;
+                            }
+                        }
+                    }
+                    h_was = Range + Surface_offset_mm;
                 }
 
                 // USBSerial.printf("%9.6f, %9.6f, %9.6f, %9.6f, %9.6f\r\n",Elapsed_time,Altitude/1000.0,  Altitude2,
@@ -367,23 +509,24 @@ float sensor_read(void) {
             dcnt++;
 
         Clearance = (float)Range / 1000.0f;
-        {
-            static float last_pa = 0.0f;
-            if (Baro_pa > 0.0f && Baro_pa != last_pa) {  // a new reading (25 Hz)
-                last_pa = Baro_pa;
-                Alt_est.update_baro(44330.0f * (1.0f - powf(Baro_pa / 101325.0f, 0.1903f)));
-            }
+        if (Baro_pa > 0.0f) {
+            const float mm = -Baro_pa * BARO_M_PER_PA * 1000.0f;  // absolute, only differences matter
+            Baro_smooth_mm = Baro_smooth_mm == 0.0f ? mm : Baro_smooth_mm + (mm - Baro_smooth_mm) * 0.02f;  // ~0.12 s
         }
-        Altitude  = Clearance;
-        Altitude2 = Floor_m + Alt_est.z_up();
+        Altitude  = alt_filter.update((float)(Range + Surface_offset_mm) / 1000.0f, Interval_time);
+        if (first_flag == 1)
+            EstimatedAltitude.update(Altitude, Az, Interval_time);
+        else
+            first_flag = 1;
+        Altitude2 = EstimatedAltitude.Altitude;
         // MAX_ALTを超えたら高度下げる（自動着陸）
         if ((Altitude2 > ALT_LIMIT && Alt_flag >= 1 && Flip_flag == 0) || RawRange == 0)
             Range0flag++;
         else
             Range0flag = 0;
         if (Range0flag > RNAGE0FLAG_MAX) Range0flag = RNAGE0FLAG_MAX;
-        Alt_velocity = Alt_est.vz_up();
-        Az_bias      = -Alt_est.bias() / 9.81f;
+        Alt_velocity = EstimatedAltitude.Velocity;
+        Az_bias      = EstimatedAltitude.Bias;
         // USBSerial.printf("Sens=%f Az=%f Altitude=%f Velocity=%f Bias=%f\n\r",Altitude, Az, Altitude2, Alt_velocity,
         // Az_bias);
     }
@@ -398,6 +541,11 @@ float sensor_read(void) {
 
     // Battery voltage check
     Voltage   = ina3221.getVoltage(INA3221_CH2);
+    if (Motor_test >= 0) {  // bench motor test only: three more I2C reads
+        Current_a[0] = ina3221.getCurrent(INA3221_CH1);
+        Current_a[1] = ina3221.getCurrent(INA3221_CH2);
+        Current_a[2] = ina3221.getCurrent(INA3221_CH3);
+    }
     baro_update();
     filterd_v = voltage_filter.update(Voltage, Control_period);
 

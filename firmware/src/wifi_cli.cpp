@@ -10,6 +10,8 @@
 //   bb erase       -> every saved flight gone, numbering from 1 again
 //   mem            -> RAM and flash, one JSON line
 //   flow [reset]   -> floor sensor live, one JSON line (reset zeroes the distance moved)
+//   motors [duty]  -> PROPS OFF: each motor alone at duty (0.3) for 2 s: battery sag, current, vibration
+//   motors rr [duty] -> PROPS OFF: only that motor, 5 times 2 s on, 2 s off (fr, fl, rr, rl)
 //   ota <bytes>    -> "OTA READY", then send the image; "ok, rebooting" or "error: ..." (old firmware stays)
 // From the Mac: tools/pull_blackbox.py, tools/flash_wifi.py (pio run -e ota -t upload), or by hand: nc stampfly.local 23
 #include "wifi_cli.hpp"
@@ -17,6 +19,7 @@
 #include "blackbox.hpp"
 #include "flight_control.hpp"
 #include "rc.hpp"
+#include "sensor.hpp"
 
 #if __has_include("secrets.h")
 #include "secrets.h"
@@ -82,17 +85,55 @@ static void ota(uint32_t size) {
     ESP.restart();
 }
 
+// Bench test, props off: each motor alone at `duty` for 2 s. A dragging motor draws more (current, battery sag);
+// a bent shaft or damaged bell shakes more (accel and gyro spread while it spins).
+static void motors(float duty, int only) {  // only: one motor, 5 times 2 s on / 2 s off, to look at it; -1 all four once
+    const char *name[4] = {"FR", "FL", "RR", "RL"};
+    duty = constrain(duty, 0.05f, 0.5f);
+    link_log('W', "bench motor test at %.0f%%: props must be off", duty * 100);
+    Client.printf("motor  vbat_sag_V  I_ch1_A  I_ch2_A  I_ch3_A  accel_sd_g  gyro_sd_dps\n");
+    for (int k = 0; k < (only < 0 ? 4 : 5) && Mode == PARKING_MODE && Client.connected(); k++) {
+        const int m = only < 0 ? k : only;
+        delay(only < 0 ? 300 : 2000);
+        const float v0 = Voltage;
+        Motor_test_duty = duty;
+        Motor_test      = m;
+        delay(700);  // spin up
+        double n = 0, sv = 0, si[3] = {0, 0, 0}, sa = 0, saa = 0, sg = 0, sgg = 0;
+        for (uint32_t t0 = millis(); millis() - t0 < 1500 && Mode == PARKING_MODE;) {
+            const float a = sqrtf(Accel_x * Accel_x + Accel_y * Accel_y + Accel_z * Accel_z);
+            const float g = sqrtf(Roll_rate * Roll_rate + Pitch_rate * Pitch_rate + Yaw_rate * Yaw_rate) * 57.3f;
+            n++, sv += Voltage, sa += a, saa += a * a, sg += g, sgg += g * g;
+            for (int c = 0; c < 3; c++) si[c] += Current_a[c];
+            delay(5);
+        }
+        Motor_test = -1;
+        if (n < 2) break;
+        Client.printf("%-5s  %10.3f  %7.3f  %7.3f  %7.3f  %10.4f  %11.2f\n", name[m], v0 - sv / n, si[0] / n, si[1] / n,
+                      si[2] / n, sqrt(fmax(0, saa / n - sa * sa / n / n)), sqrt(fmax(0, sgg / n - sg * sg / n / n)));
+    }
+    Motor_test = -1;
+    Client.print("end\n");
+}
+
 static void run(char *line) {
     char whole[sizeof(Line)];
     strcpy(whole, line);
     char *cmd = strtok(line, " \t"), *arg = strtok(NULL, " \t");
     if (!cmd) return;
     if (!strcmp(cmd, "help")) {
-        Client.print("version | bb | bb get <seq> | bb erase | mem | flow [reset] | ota <bytes>\nend\n");
+        Client.print("version | bb | bb get <seq> | bb erase | mem | flow [reset] | motors [fr|fl|rr|rl] [duty] (props off!) | ota <bytes>\nend\n");
     } else if (!strcmp(cmd, "version")) {
         Client.printf("StampFly %s\nend\n", FW_VERSION);
     } else if (Mode != PARKING_MODE) {
         Client.print("error: only while parked\n");
+    } else if (!strcmp(cmd, "motors")) {
+        const char *duty = strtok(NULL, " \t");
+        int only = -1;
+        const char *name[4] = {"fr", "fl", "rr", "rl"};
+        for (int i = 0; arg && i < 4; i++)
+            if (!strcasecmp(arg, name[i])) only = i;
+        motors(only >= 0 ? (duty ? atof(duty) : 0.3f) : arg ? atof(arg) : 0.3f, only);
     } else if (!strcmp(cmd, "ota") && arg) {
         ota(strtoul(arg, NULL, 10));
     } else {
