@@ -53,6 +53,8 @@ public:
     /// 間隔がこの周期数（3/2 倍）を超えて始まった実行開始は「遅れ」。
     static constexpr uint32_t kLateNumerator   = 3;
     static constexpr uint32_t kLateDenominator = 2;
+    /// The "recent" maxima cover the last two closed windows of this length (black box at 25 Hz; stampfly-neural-pilot)
+    static constexpr uint32_t kRecentWindowUs  = 40000;
 
     explicit LoopTimingMonitor(uint32_t period_us) : period_us_(period_us) {}
 
@@ -66,6 +68,7 @@ public:
         if (has_wake_) {
             countInterval(now_us - last_wake_us_, now_us);
         }
+        rollRecentWindow(now_us);
         has_wake_     = true;
         last_wake_us_ = now_us;
         busy_pending_ = true;
@@ -91,8 +94,30 @@ public:
     const LoopTiming& result() const { return stats_; }
 
 private:
+    // Closes the recent window once it is kRecentWindowUs old: its maxima become recent_*_max_us
+    // (stampfly-neural-pilot: the black box records them, so a stall shows in the flight record)
+    void rollRecentWindow(uint32_t now_us)
+    {
+        if (!has_window_) {
+            has_window_ = true, window_start_us_ = now_us;
+            return;
+        }
+        if (now_us - window_start_us_ < kRecentWindowUs) {
+            return;
+        }
+        // the last TWO closed windows: a value stays at least 80 ms, so a 25 Hz reader cannot miss it
+        stats_.recent_period_max_us = window_period_max_us_ > prev_period_max_us_ ? window_period_max_us_ : prev_period_max_us_;
+        stats_.recent_busy_max_us   = window_busy_max_us_ > prev_busy_max_us_ ? window_busy_max_us_ : prev_busy_max_us_;
+        prev_period_max_us_ = window_period_max_us_, prev_busy_max_us_ = window_busy_max_us_;
+        window_period_max_us_ = 0, window_busy_max_us_ = 0;
+        window_start_us_ = now_us;
+    }
+
     void countInterval(uint32_t interval_us, uint32_t wake_us)
     {
+        if (interval_us > window_period_max_us_) {
+            window_period_max_us_ = interval_us;
+        }
         const bool late = interval_us > period_us_ * kLateNumerator / kLateDenominator;
         if (interval_us > stats_.period_max_us) {
             stats_.period_max_us = interval_us;
@@ -114,6 +139,9 @@ private:
 
     void countBusy(uint32_t busy_us)
     {
+        if (busy_us > window_busy_max_us_) {
+            window_busy_max_us_ = busy_us;
+        }
         const bool over = busy_us > period_us_;
         if (busy_us > stats_.busy_max_us) {
             stats_.busy_max_us = busy_us;
@@ -137,6 +165,12 @@ private:
     uint32_t   last_wake_us_  = 0;
     bool       has_wake_      = false;   // a previous wake exists / 前回の実行開始がある
     bool       busy_pending_  = false;   // a wake is waiting for its onDone / onDone を待つ実行開始がある
+    uint32_t   window_start_us_      = 0;
+    uint32_t   window_period_max_us_ = 0;
+    uint32_t   window_busy_max_us_   = 0;
+    uint32_t   prev_period_max_us_   = 0;
+    uint32_t   prev_busy_max_us_     = 0;
+    bool       has_window_           = false;
     bool       armed_         = false;   // armed at the latest wake / 直近の実行開始で ARM 中だったか
 };
 

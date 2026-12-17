@@ -162,6 +162,24 @@ TEST(done_without_a_wake_is_ignored)
     ASSERT_TRUE(monitor.result().busy_max_us == 700);
 }
 
+// stampfly-neural-pilot: the black box reads the longest interval / busy time of the last two closed 40 ms windows
+TEST(recent_window_reports_the_last_window_only)
+{
+    sf::LoopTimingMonitor monitor(kPeriodUs);
+    uint32_t t = 1000;
+    for (int i = 0; i < 20; i++, t += kPeriodUs) cycle(monitor, t, 500);   // 50 ms steady
+    ASSERT_TRUE(monitor.result().recent_period_max_us == kPeriodUs);
+    t += 161000;                                                            // a 161 ms stall
+    cycle(monitor, t, 500);
+    ASSERT_TRUE(monitor.result().period_max_us >= 161000);
+    for (int i = 0; i < 28; i++) { t += kPeriodUs; cycle(monitor, t, 500); }   // 70 ms later it still shows
+    ASSERT_TRUE(monitor.result().recent_period_max_us >= 161000);
+    for (int i = 0; i < 40; i++) { t += kPeriodUs; cycle(monitor, t, 500); }   // two quiet windows later
+    ASSERT_TRUE(monitor.result().recent_period_max_us == kPeriodUs);
+    ASSERT_TRUE(monitor.result().recent_busy_max_us == 500);
+    ASSERT_TRUE(monitor.result().period_max_us >= 161000);                  // the since-boot max stays
+}
+
 int main()
 {
     printf("=== LoopTimingMonitor unit tests ===\n");
@@ -174,6 +192,7 @@ int main()
     run_the_arm_edge_stall_is_counted_as_armed();
     run_uint32_clock_wrap_is_handled();
     run_done_without_a_wake_is_ignored();
+    run_recent_window_reports_the_last_window_only();
 
     printf("\n=== Results: %d run, %d passed, %d failed ===\n",
            tests_run, tests_passed, tests_failed);

@@ -296,6 +296,12 @@ void Failsafe::checkBattery()
         return;
     }
 
+    // stampfly-neural-pilot: below 2 V there is no battery (USB power only, about 1 V): no alarm on the bench.
+    // Arming stays blocked by the state manager's own USB-power check (safety.battery.usb_v).
+    if (power.voltage < 2.0f) {
+        return;
+    }
+
     // The decision (when to raise the WARNING and the EMERGENCY, the re-raise cadence, the
     // spacing against a chattering voltage) is BatteryAlertPolicy's; this function publishes it.
     // 判断（WARNING・EMERGENCY を出すタイミング、再発報の周期、ばたつく電圧に対する間隔）は

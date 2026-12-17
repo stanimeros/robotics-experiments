@@ -1314,7 +1314,7 @@ void PidController::learnTrim(const StateEstimate& state, const CommandSetpoint&
         phase_ == VerticalPhase::Grounded) {
         params::set_float("attitude.roll.trim",  roll_trim_);
         params::set_float("attitude.pitch.trim", pitch_trim_);
-        params::save();
+        params::request_save();   // saved by the black box task once disarmed: a flash write here stalled this loop 161 ms
     }
     trim_prev_phase_ = phase_;
 
@@ -1472,7 +1472,7 @@ void PidController::persistHoverThrust()
          hover_prev_phase_ == VerticalPhase::Landing) &&
         phase_ == VerticalPhase::Grounded) {
         params::set_float("hover.thrust_corr", hover_thrust_ / kMassG);
-        params::save();
+        params::request_save();   // saved by the black box task once disarmed (see learnTrim)
     }
     hover_prev_phase_ = phase_;
 }

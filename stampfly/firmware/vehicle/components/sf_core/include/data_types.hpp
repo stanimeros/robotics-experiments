@@ -625,6 +625,8 @@ struct LoopTiming {
     uint32_t armed_late_count;
     uint32_t armed_busy_max_us;         // [us]
     uint32_t armed_over_budget_count;
+    uint32_t recent_period_max_us;      // [us] longest interval in the last two closed 40 ms windows (stampfly-neural-pilot: black box)
+    uint32_t recent_busy_max_us;        // [us] longest busy time in that window
 };
 
 /// The boundaries of the control path at which ControlTask checks that numbers are finite, from the input

@@ -112,6 +112,14 @@ bool set_int(const char* name, int32_t value);
 /// 全パラメータをNVSに保存する
 void save();
 
+/// Ask for save() later, in a task allowed to stall (stampfly-neural-pilot). save() writes every parameter to flash,
+/// which can stop both cores for 100+ ms (a 161 ms ControlTask stall while armed, 2026-12-17): the PID's landing
+/// persist (trim, hover thrust) only asks, and the black box task saves once disarmed (blackbox.cpp).
+void request_save();
+
+/// save() if it was asked for; true if it saved. Call only where a stall is harmless (disarmed).
+bool save_if_requested();
+
 /// Return true if this parameter has a value saved in NVS.
 /// このパラメータが NVS に保存済みなら true。
 bool has_saved(const char* name);

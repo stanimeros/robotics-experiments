@@ -56,6 +56,8 @@
 #include "barometric_height_estimator.hpp"   // kBaroHeightFlag* (the CLI shows the barometric height)
 #include "tasks.hpp"      // flush_log_sink()
 #include "params.hpp"
+#include "blackbox.hpp"   // `bb`
+#include "ota.hpp"        // `ota`
 #include "flight_state.hpp"
 #include "failsafe_status_guard.hpp"   // a stale failsafe_status reads as ToF silent
 #include "config.hpp"
@@ -529,11 +531,40 @@ int cmd_sensor(int argc, char** argv)
 
 /// `version` — firmware name + build date/time.
 /// `version` — ファーム名＋ビルド日時。
+/// `bb` — the black box: recorder running, slot, saved flights; `bb get <slot>` one flight in base64
+/// (tools/pull_blackbox.py; stampfly-neural-pilot)
+int cmd_bb(int argc, char** argv)
+{
+    if (argc == 3 && std::strcmp(argv[1], "get") == 0) {
+        if (!sf::blackbox::printSlot(static_cast<uint32_t>(std::strtoul(argv[2], nullptr, 10)))) {
+            std::printf("BB NONE\n");
+            return 1;
+        }
+        return 0;
+    }
+    sf::blackbox::printStatus();
+    return 0;
+}
+
+/// `ota` — open the firmware update window: 60 s on TCP port 3232 (tools/flash_wifi.py; stampfly-neural-pilot)
+int cmd_ota(int argc, char** argv)
+{
+    (void)argc;
+    (void)argv;
+    const char* reason = nullptr;
+    if (!sf::ota::startWindow(&reason)) {
+        std::printf("OTA REFUSED: %s\n", reason);
+        return 1;
+    }
+    std::printf("OTA OPEN: send the image to port %u within 60 s\n", unsigned(sf::ota::kPort));
+    return 0;
+}
+
 int cmd_version(int argc, char** argv)
 {
     (void)argc;
     (void)argv;
-    std::printf("StampFly vehicle firmware\n");
+    std::printf("StampFly vehicle firmware %s\n", SF_FORK_VERSION);
     std::printf("build : %s %s\n", __DATE__, __TIME__);
     return 0;
 }
@@ -1786,6 +1817,8 @@ const CliCommand kCommands[] = {
     {"status",  "Show flight state, pairing, attitude, battery, sensors", &cmd_status},
     {"sensor",  "sensor [imu|mag|baro|tof|flow|power|all] — print readings", &cmd_sensor},
     {"version", "Show firmware version / build date",            &cmd_version},
+    {"ota",     "ota — firmware update over WiFi: opens port 3232 for 60 s (parked only)", &cmd_ota},
+    {"bb",      "bb [get <slot>] — black box: recorder, saved flights / one flight (base64)", &cmd_bb},
     {"mac",     "Show this vehicle's MAC and 4-hex-digit label",  &cmd_mac},
     {"pair",    "pair [start|status] — (re-)enter pairing / show bind", &cmd_pair},
     {"unpair",  "Clear pairing and re-enter pairing mode",       &cmd_unpair},

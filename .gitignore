@@ -25,3 +25,6 @@ pre-rewrite-history.bundle
 sdkconfig
 sdkconfig.old
 managed_components/
+
+# simulator run output (GUI, scenario runner)
+stampfly/simulator/sils/viz/out_*/

@@ -9,11 +9,14 @@
  * Writing flash in flight: an ERASE stalls both cores for tens of ms (37 ms measured by StampFly Ecosystem,
  * see log.blackbox.enable in params.cpp); programming one 256-byte page stalls them under a millisecond. So
  * each flight goes into its own slot of the `blackbox` partition that was erased while parked, one page at a
- * time; the events and the header follow after landing. A flight that loses power keeps its samples (the
- * header is missing: tools/pull_blackbox.py reads up to the first erased bytes).
+ * time; the events and the rest of the header follow after landing. The header's fixed part and the flight number
+ * are written at arming (flash bits only go 1 -> 0, so the counts are added in the same bytes after landing): a
+ * flight that loses power keeps its samples and its number (samples, events, data bytes stay 0xFFFFFFFF;
+ * tools/pull_blackbox.py reads up to the first erased bytes), and the boot scan counts it, so it is not the slot
+ * erased next (v11 erased such flights at the next boot, 2026-12-17).
  *
- * Slot layout (format v11, little endian), decoded by tools/pull_blackbox.py:
- *   0      Header, 64 bytes: "SFBB", u16 version = 11, u16 sample bytes, u16 Hz, u16 0, u32 flight number,
+ * Slot layout (format v12, little endian), decoded by tools/pull_blackbox.py:
+ *   0      Header, 64 bytes: "SFBB", u16 version = 12, u16 sample bytes, u16 Hz, u16 0, u32 flight number,
  *          u32 samples, u32 events, u32 data bytes (from 256), u32 free heap at arming [bytes], char fw[16], 16 bytes 0
  *   256    Samples (Sample, below), then the events: u32 t_ms, u8 length, text (no terminator)
  */
@@ -35,12 +38,11 @@
 
 #include "data_types.hpp"
 #include "flight_state.hpp"
+#include "params.hpp"
 #include "topics.hpp"
 
 namespace sf {
 namespace blackbox {
-
-void startHttp();   // blackbox_http.cpp
 
 namespace {
 
@@ -69,8 +71,11 @@ struct __attribute__((packed)) Sample {
     int16_t  flow_dx, flow_dy;           // floor sensor counts
     uint8_t  flow_q;
     uint16_t vbat_mv;
+    uint16_t ctrl_period_ds;             // ControlTask: longest wake-to-wake interval in the last 40-80 ms, 0.1 ms (2.5 normal)
+    uint16_t ctrl_busy_ds;               // ControlTask: longest busy time in the last 40-80 ms, 0.1 ms
+    uint16_t imu_period_ds;              // ImuTask: longest wake-to-wake interval in the last 40-80 ms, 0.1 ms
 };
-static_assert(sizeof(Sample) == 53, "the decoder (tools/pull_blackbox.py) expects 53 bytes");
+static_assert(sizeof(Sample) == 59, "the decoder (tools/pull_blackbox.py) expects 59 bytes");
 
 struct __attribute__((packed)) Header {
     char     magic[4];
@@ -92,6 +97,8 @@ int64_t  g_start_us  = 0;
 bool     g_recording = false;
 uint32_t g_heap      = 0;
 std::atomic<bool> g_busy{false};   // erasing or finishing a slot: a takeoff waits
+std::atomic<uint32_t> g_loops{0};      // recorder loop passes (CLI `bb`: is it running?)
+std::atomic<int64_t>  g_last_loop_us{0};
 float    g_sticks[4] = {0, 0, 0, 0};
 volatile bool g_link = false;
 
@@ -109,6 +116,8 @@ Sample makeSample(int64_t now_us)
     const ControllerStatus ctrl = controller_status.latest();
     const MotorOutput motor = actuator_motor.latest();
     const PowerData power = sensor_power.latest();
+    const LoopTiming ctrl_loop = control_loop_timing.latest();
+    const LoopTiming imu_loop = imu_loop_timing.latest();
 
     Sample s = {};
     s.t_ms  = uint32_t((now_us - g_start_us) / 1000);
@@ -145,6 +154,10 @@ Sample makeSample(int64_t now_us)
     s.flow_dy = snap.flow_dy;
     s.flow_q  = snap.flow_squal;
     s.vbat_mv = uint16_t(power.voltage > 0 ? power.voltage * 1000.0f : 0);
+    auto ds = [](uint32_t us) { return uint16_t(us / 100 > 65535 ? 65535 : us / 100); };
+    s.ctrl_period_ds = ds(ctrl_loop.recent_period_max_us);
+    s.ctrl_busy_ds   = ds(ctrl_loop.recent_busy_max_us);
+    s.imu_period_ds  = ds(imu_loop.recent_period_max_us);
     return s;
 }
 
@@ -209,10 +222,28 @@ void prepareNextSlot(bool scan)
              double(esp_timer_get_time() - t0) * 1e-6);
 }
 
+// The header's fixed part; the counts stay 0xFFFFFFFF (erased) until landing
+Header fixedHeader()
+{
+    Header h;
+    std::memset(&h, 0, sizeof(h));
+    std::memcpy(h.magic, "SFBB", 4);
+    h.version = 12, h.sample_bytes = sizeof(Sample), h.hz = kHz;
+    h.flight = g_flight;
+    h.samples = h.events = h.data_bytes = h.heap = 0xFFFFFFFF;
+    std::strncpy(h.fw, SF_FORK_VERSION, sizeof(h.fw) - 1);
+    return h;
+}
+
 void startFlight()
 {
     g_pos = 0, g_samples = 0, g_full = false, g_page_fill = 0;
-    if (!g_slot_ready) ESP_LOGW(TAG, "slot not ready: this flight is not recorded");
+    if (!g_slot_ready) {
+        ESP_LOGW(TAG, "slot not ready: this flight is not recorded");
+        return;
+    }
+    const Header h = fixedHeader();   // one 64-byte write: well under a millisecond
+    esp_partition_write(g_part, slotStart(g_slot), &h, sizeof(h));
 }
 
 void addSample(const Sample& s)
@@ -241,11 +272,8 @@ void finishFlight()
         writeData(e.text, len);
     }
     flushData();
-    Header h = {};
-    std::memcpy(h.magic, "SFBB", 4);
-    h.version = 11, h.sample_bytes = sizeof(Sample), h.hz = kHz;
-    h.flight = g_flight, h.samples = g_samples, h.events = total - first, h.heap = g_heap, h.data_bytes = g_pos;
-    std::strncpy(h.fw, SF_FORK_VERSION, sizeof(h.fw) - 1);
+    Header h = fixedHeader();   // same bytes as at arming, plus the counts (bits 1 -> 0 only)
+    h.samples = g_samples, h.events = total - first, h.heap = g_heap, h.data_bytes = g_pos;
     esp_partition_write(g_part, slotStart(g_slot), &h, sizeof(h));
     ESP_LOGI(TAG, "flight %u saved: %.1f s, %u events", unsigned(g_flight), double(g_samples) / kHz, unsigned(h.events));
     g_slot = (g_slot + 1) % g_slots;
@@ -286,19 +314,22 @@ void task(void*)
     initStorage();
     ESP_LOGI(TAG, "free memory %u KB, lowest since boot %u KB", unsigned(heap_caps_get_free_size(MALLOC_CAP_8BIT) / 1024),
              unsigned(heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT) / 1024));
-#ifdef ESP_PLATFORM
-    startHttp();
-#endif
     int64_t landed_us = 0;
     TickType_t wake = xTaskGetTickCount();
     for (;;) {
         const int64_t now_us = esp_timer_get_time();
         const bool armed = system_mode.latest().armed;
+        g_loops.fetch_add(1), g_last_loop_us.store(now_us);
         if (armed && !g_recording) {
             g_recording = true, g_start_us = now_us, landed_us = 0;
             g_event_count.store(0);
             g_heap = uint32_t(heap_caps_get_free_size(MALLOC_CAP_8BIT));
             startFlight();
+        }
+        if (!armed && !g_recording) {   // the PID's landing persist (params::request_save): a takeoff waits for it
+            g_busy.store(true);
+            if (params::save_if_requested()) ESP_LOGI(TAG, "learned parameters saved (parked)");
+            g_busy.store(false);
         }
         if (g_recording) {
             addSample(makeSample(now_us));
@@ -342,15 +373,16 @@ bool slotInfo(uint32_t slot, uint32_t* flight, uint32_t* bytes, bool* finished)
     if (g_part == nullptr || slot >= g_slots) return false;
     Header h;
     if (esp_partition_read(g_part, slotStart(slot), &h, sizeof(h)) != ESP_OK) return false;
-    *finished = std::memcmp(h.magic, "SFBB", 4) == 0 && h.data_bytes != 0xFFFFFFFF;
+    const bool ours = std::memcmp(h.magic, "SFBB", 4) == 0 && h.version >= 12;
+    *finished = ours && h.data_bytes != 0xFFFFFFFF;
     if (*finished) {
         *flight = h.flight, *bytes = kDataStart + h.data_bytes;
         return true;
     }
-    // No header: a flight that lost power (samples, no header) or an empty slot. Its length: up to the first
-    // erased page (slot == g_slot while recording is the flight in progress: left out).
+    // Not finished: a flight that lost power (samples, its number in v12) or an empty slot. Its length: up to the
+    // first erased page (slot == g_slot while recording is the flight in progress: left out).
     if (slot == g_slot) return false;
-    {   // must start like one of our flights: older firmware left other data in this flash (2026-12-17)
+    if (!ours) {   // must start like one of our flights: older firmware left other data in this flash (2026-12-17)
         Sample first;
         if (esp_partition_read(g_part, slotStart(slot) + kDataStart, &first, sizeof(first)) != ESP_OK) return false;
         if (first.t_ms > 1000 || first.state > 7 || first.flags > 7 || first.vbat_mv > 5000) return false;
@@ -365,7 +397,7 @@ bool slotInfo(uint32_t slot, uint32_t* flight, uint32_t* bytes, bool* finished)
         pos += sizeof(page);
     }
     if (pos == kDataStart) return false;
-    *flight = 0, *bytes = pos;
+    *flight = ours ? h.flight : 0, *bytes = pos;
     return true;
 }
 
@@ -379,12 +411,74 @@ uint32_t slotCount()
 {
     return g_slots;
 }
+
+void printStatus()
+{
+    const uint32_t loops = g_loops.load();
+    const int64_t age_ms = loops ? (esp_timer_get_time() - g_last_loop_us.load()) / 1000 : -1;
+    std::printf("recorder: %s (loop passes %lu, last %lld ms ago), slot %lu of %lu %s, next flight %lu%s%s\n",
+                loops && age_ms < 500 ? "running" : "NOT RUNNING", (unsigned long)loops, (long long)age_ms,
+                (unsigned long)g_slot, (unsigned long)g_slots, g_slot_ready ? "ready" : "NOT READY", (unsigned long)g_flight,
+                g_recording ? ", recording" : "", g_busy.load() ? ", saving" : "");
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < g_slots; i++) {
+        uint32_t flight = 0, bytes = 0;
+        bool finished = false;
+        if (!slotInfo(i, &flight, &bytes, &finished)) continue;
+        std::printf("  slot %2lu: flight %lu, %lu bytes, %s\n", (unsigned long)i, (unsigned long)flight,
+                    (unsigned long)bytes, finished ? "finished" : "not finished (lost power?)");
+        n++;
+    }
+    std::printf("flights : %lu saved (bb get <slot>)\n", (unsigned long)n);
+}
+
+bool printSlot(uint32_t slot)
+{
+    uint32_t flight = 0, bytes = 0;
+    bool finished = false;
+    if (!slotInfo(slot, &flight, &bytes, &finished)) return false;
+    static const char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    static uint8_t in[57 * 16];      // static: the CLI task's stack is small
+    static char    line[77];
+    std::printf("BB %lu %lu %lu\n", (unsigned long)slot, (unsigned long)flight, (unsigned long)bytes);
+    for (uint32_t pos = 0; pos < bytes;) {
+        const uint32_t take = bytes - pos < sizeof(in) ? bytes - pos : sizeof(in);
+        if (!readSlot(slot, pos, in, take)) break;
+        for (uint32_t i = 0; i < take; i += 57) {   // 57 bytes -> one 76-character line
+            const uint32_t n = take - i < 57 ? take - i : 57;
+            size_t o = 0;
+            for (uint32_t j = 0; j < n; j += 3) {
+                const uint32_t b0 = in[i + j], b1 = j + 1 < n ? in[i + j + 1] : 0, b2 = j + 2 < n ? in[i + j + 2] : 0;
+                const uint32_t v = b0 << 16 | b1 << 8 | b2;
+                line[o++] = kB64[v >> 18 & 63];
+                line[o++] = kB64[v >> 12 & 63];
+                line[o++] = j + 1 < n ? kB64[v >> 6 & 63] : '=';
+                line[o++] = j + 2 < n ? kB64[v & 63] : '=';
+            }
+            line[o] = '\0';
+            std::printf("%s\n", line);
+        }
+        pos += take;
+    }
+    std::printf("BB END\n");
+    return true;
+}
+#else
+void printStatus()
+{
+    std::printf("recorder: %s (loop passes %lu), %s\n", g_loops.load() ? "running" : "NOT RUNNING",
+                (unsigned long)g_loops.load(), g_recording ? "recording" : "parked");
+}
+bool printSlot(uint32_t) { return false; }   // SILS: not saved on the host
 #endif
 
 void start()
 {
     ESP_LOGI(TAG, "free memory at start %u KB", unsigned(heap_caps_get_free_size(MALLOC_CAP_8BIT) / 1024));
-    xTaskCreatePinnedToCore(task, "BlackboxTask", 4096, nullptr, 4, nullptr, 0);
+    // Priority 7 (was 4). On battery boots the recorder never reached its loop in 1.0.0-1.0.2: it hung starting the
+    // web server (removed); 1.0.2's CLI `bb` showed storage ready and 0 loop passes (2026-12-17)
+    const BaseType_t ok = xTaskCreatePinnedToCore(task, "BlackboxTask", 4096, nullptr, 7, nullptr, 0);
+    if (ok != pdPASS) ESP_LOGE(TAG, "recorder task not created: flights are not recorded");
 }
 
 }  // namespace blackbox

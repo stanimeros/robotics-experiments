@@ -30,7 +30,7 @@ The PID stays on board: it is what the network is measured against, and it takes
   obstacle stop and update over WiFi added, and the furniture fix: over a couch or table the height now moves under 0.12 m
   (was up to 0.5 m, or a fall into it, black box flights 6-8). Tested in its simulator (it runs the real firmware code):
   169 of 175 test flights pass; the 6 others fail the same way on the makers' original code. On the drone (bench, motors
-  off, 2026-12-17): boots, WiFi and stampfly.local, the phone connects over Bluetooth, black box download, firmware update
+  off, 2026-12-17): boots, WiFi, the phone connects over Bluetooth, black box download, firmware update
   over WiFi (22 s); 28 KB RAM free (it was 2 KB before trimming oversized stacks and buffers). **Not flown yet**: next a
   props-off hop from the app, then a short tethered hop.
 - **Firmware before 1.0** (Arduino, in the git history up to 2026-12-17): position hold, network p13 on board (not flown).
@@ -66,7 +66,7 @@ phone app ──BLE──▶ drone (ESP32-S3) ──▶ 4 motors
 | [`stampfly/`](stampfly/) | Drone firmware 1.0 (ESP-IDF) and the simulator that runs it, from stampfly_ecosystem plus our changes |
 | [`nn/`](nn/) | Simulator calibrated on the black box, PPO training of the pilot network; `nn/core/` the network's code for the drone |
 | [`app/`](app/) | Flutter app: finds the drone over BLE, sticks, Hop / Land / Kill, live telemetry |
-| [`tools/`](tools/) | `pull_blackbox.py`: pulls the drone's recorded flights over WiFi into `logs/blackbox/v11/` |
+| [`tools/`](tools/) | `pull_blackbox.py`: pulls the drone's recorded flights over WiFi into `logs/blackbox/v12/`; `flash_wifi.py`: firmware update over WiFi |
 | [`docs/`](docs/) | The RoboLink BLE protocol, and [what we changed over the original PID](docs/tuned-pid.md) |
 
 Flight logs, hardware notes and firmware backups stay local (gitignored).

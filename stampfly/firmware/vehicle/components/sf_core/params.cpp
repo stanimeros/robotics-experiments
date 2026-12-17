@@ -24,6 +24,7 @@
 #include "esp_timer.h"   // reload-callback timestamps / 再読込コールバックの時刻印
 #include "nvs_flash.h"
 #include "nvs.h"
+#include <atomic>
 #include <cstring>
 #include <cstdio>   // snprintf (NVS key derivation) / snprintf（NVSキー導出）
 #include <cmath>
@@ -1375,6 +1376,22 @@ void save()
     } else {
         ESP_LOGI(TAG, "Saved %d parameters to NVS", saved);
     }
+}
+
+namespace {
+std::atomic<bool> g_save_requested{false};
+}
+
+void request_save()
+{
+    g_save_requested.store(true);
+}
+
+bool save_if_requested()
+{
+    if (!g_save_requested.exchange(false)) return false;
+    save();
+    return true;
 }
 
 bool has_saved(const char* name)

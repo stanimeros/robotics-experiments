@@ -346,8 +346,12 @@ TEST(battery_reading_of_0_1_volt_or_less_is_no_reading)
     Fixture fixture;
     BatteryResult result = runBatteryCycle(fixture, kNoReadingVoltageV);
     ASSERT_MSG(result.warnings == 0 && result.emergencies == 0, "alert on a no-reading value");
-    result = runBatteryCycle(fixture, kNoReadingVoltageV + 0.01f);
-    ASSERT_MSG(result.emergencies == 1, "a reading just above 0.1 V is a real (empty) pack");
+    // stampfly-neural-pilot: below 2 V is USB power without a battery (about 1 V): no alarm; arming stays blocked
+    // by the state manager's USB check. From 2 V up it is a real (empty) pack.
+    result = runBatteryCycle(fixture, 0.95f);
+    ASSERT_MSG(result.warnings == 0 && result.emergencies == 0, "alarm on USB power (no battery)");
+    result = runBatteryCycle(fixture, 2.0f);
+    ASSERT_MSG(result.emergencies == 1, "a reading of 2 V is a real (empty) pack");
 }
 
 TEST(battery_warning_is_latched_re_raised_every_50_updates_and_released_with_hysteresis)
