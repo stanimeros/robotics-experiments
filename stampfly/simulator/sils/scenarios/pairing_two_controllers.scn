@@ -17,5 +17,6 @@
 #      pending-bind candidate on its first packet -> Paired.
 #
 #  <t>  ch          <thr> <roll> <pitch> <yaw> <arm> <hold_ms> <rate_hz>
+   0    param      comm.auto_pair 1                                  # stampfly-neural-pilot: our fork does not pair by itself (flies from the phone app); this test is about pairing
    0    rc_ctrl_a   2048  2048   2048    2048  0     5000      50   # A: WRONG-address Tx only, disarmed 5 s — own-address filter must reject every packet (boot + auto-Pairing settle)
    +    rc_ctrl_b   2048  2048   2048    2048  0     3000      50   # B: correctly-addressed Tx starts — binds on its first packet, disarmed 3 s hold

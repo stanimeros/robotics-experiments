@@ -1,10 +1,13 @@
-# StampFly vehicle Partition Table
-# StampFly vehicle パーティションテーブル
-#
-# @design detailed_design.md §8 — Memory layout                        [--]
+# StampFly vehicle Partition Table (stampfly-neural-pilot): two app slots for the update over WiFi
+# (components/sf_blackbox/blackbox_http.cpp; was one 3 MB factory slot, the app is about 1.5 MB) and the
+# black box (raw, 12 slots of 256 KB, components/sf_blackbox/blackbox.cpp). `storage` (SPIFFS) is left to the
+# stock logger, which is off by default (log.blackbox.enable): it stalled the flight loop with flash erases.
 #
 # Name,    Type, SubType, Offset,   Size,     Flags
 nvs,       data, nvs,     0x9000,   0x6000,
-phy_init,  data, phy,     0xF000,   0x1000,
-factory,   app,  factory, 0x10000,  0x300000,
-storage,   data, spiffs,  0x310000, 0x200000,
+otadata,   data, ota,     0xF000,   0x2000,
+phy_init,  data, phy,     0x11000,  0x1000,
+ota_0,     app,  ota_0,   0x20000,  0x240000,
+ota_1,     app,  ota_1,   0x260000, 0x240000,
+storage,   data, spiffs,  0x4A0000, 0x40000,
+blackbox,  data, 0x40,    0x4E0000, 0x300000,

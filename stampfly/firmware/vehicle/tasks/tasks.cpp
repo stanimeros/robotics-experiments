@@ -28,6 +28,8 @@
  * @design hardware_init.md §4 — Phase 4: tasks::start_all()            [OK]
  */
 
+#include "robolink.hpp"
+#include "blackbox.hpp"
 #include "tasks.hpp"
 #include "config.hpp"
 #include "esp_log.h"
@@ -66,8 +68,9 @@ void start_all()
     // センサタスク (core 0)。
     xTaskCreatePinnedToCore(FlowTask, "FlowTask",
         config::STACK_OPTFLOW, nullptr, config::PRIORITY_OPTFLOW, nullptr, 0);
-    xTaskCreatePinnedToCore(MagTask, "MagTask",
-        config::STACK_MAG, nullptr, config::PRIORITY_MAG, nullptr, 0);
+    // stampfly-neural-pilot: MagTask not started (RAM for the phone app's Bluetooth; the magnetometer is not fused by default)
+    // xTaskCreatePinnedToCore(MagTask, "MagTask",
+    // config::STACK_MAG, nullptr, config::PRIORITY_MAG, nullptr, 0);
     xTaskCreatePinnedToCore(BaroTask, "BaroTask",
         config::STACK_BARO, nullptr, config::PRIORITY_BARO, nullptr, 0);
     xTaskCreatePinnedToCore(TofTask, "TofTask",
@@ -79,8 +82,9 @@ void start_all()
     // 通信・サービスタスク (core 0)。
     xTaskCreatePinnedToCore(CommTask, "CommTask",
         config::STACK_COMM, nullptr, config::PRIORITY_COMM, nullptr, 0);
-    xTaskCreatePinnedToCore(TelemetryTask, "TelemetryTask",
-        config::STACK_TELEMETRY, nullptr, config::PRIORITY_TELEMETRY, nullptr, 0);
+    // stampfly-neural-pilot: TelemetryTask not started (RAM for the phone app's Bluetooth; the PC data stream over WiFi, unused: the black box records flights)
+    // xTaskCreatePinnedToCore(TelemetryTask, "TelemetryTask",
+    // config::STACK_TELEMETRY, nullptr, config::PRIORITY_TELEMETRY, nullptr, 0);
     xTaskCreatePinnedToCore(ButtonTask, "ButtonTask",
         config::STACK_BUTTON, nullptr, config::PRIORITY_BUTTON, nullptr, 0);
     xTaskCreatePinnedToCore(NotifyTask, "NotifyTask",
@@ -97,9 +101,12 @@ void start_all()
     // TelloStateTask は ApiTask から独立 — ApiTask が移動/autotune でブロック中も
     // UDP:8890 状態ストリームを流し続ける（djitellopy はブロッキングコマンド中も背景
     // スレッドで状態を読む）。
-    xTaskCreatePinnedToCore(TelloStateTask, "TelloStateTask",
-        config::STACK_TELLO_STATE, nullptr, config::PRIORITY_TELLO_STATE, nullptr, 0);
+    // stampfly-neural-pilot: TelloStateTask not started (RAM for the phone app's Bluetooth; the Tello UDP state stream, unused)
+    // xTaskCreatePinnedToCore(TelloStateTask, "TelloStateTask",
+    // config::STACK_TELLO_STATE, nullptr, config::PRIORITY_TELLO_STATE, nullptr, 0);
 
+    sf::robolink::start();   // the phone app link (RoboLinkTask + Bluetooth)
+    sf::blackbox::start();   // flight recorder, its download and the firmware update over WiFi
     ESP_LOGI(TAG, "All 16 tasks started");
 }
 

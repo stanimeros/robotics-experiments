@@ -88,6 +88,8 @@ struct EskfConfig {
 
     // Gates / 判定しきい値
     float tof_innov_gate   = 0.5f;        // [m] absolute
+    // Furniture edges (changeOfSurface()): the most the ToF may jump between two readings beyond the estimated movement. 0 = off.
+    float tof_edge_gate    = 0.10f;       // [m]
     float baro_innov_gate  = 0.5f;        // [m] absolute
     float mag_chi2_gate    = 7.81f;       // χ²(3, 0.95)
     float accel_chi2_gate  = 7.81f;       // χ²(3, 0.95)
@@ -237,6 +239,8 @@ public:
     /// What updateToF() did with the last sample (adopted or gated out, and the innovation).
     /// updateToF() が直近のサンプルをどう扱ったか（採用か棄却か、とイノベーション）。
     ToFObservation lastToFObservation() const { return last_tof_; }
+    /// [m] sum of all height shifts made because the surface below changed (StateEstimate::surface_shift)
+    float surfaceShift() const { return surface_shift_; }
     void updateToFVelocity(float distance, float dt);  // ToF velocity observation
     void updateBaro(float altitude);
     void updateMag(const Vec3& mag);
@@ -404,6 +408,16 @@ private:
     bool  tof_gate_suspended_              = false;
     ToFObservation last_tof_;   // outcome of the last updateToF() / 直近の updateToF() の結果
     float tof_gate_suspended_elapsed_s_    = 0.0f;
+
+    // Furniture edges (changeOfSurface())
+    float surface_shift_   = 0.0f;   // [m] never reset: the controller follows its changes
+    float edge_height_     = 0.0f;   // [m] last ToF height
+    float edge_level_      = 0.0f;   // [m] ToF height minus estimated height, smoothed: stays put over a flat surface
+    float edge_level_var_  = 0.0f;   // [m^2] its scatter from one reading to the next
+    float edge_age_s_      = 10.0f;  // [s] since edge_height_
+    uint8_t edge_rejected_ = 0;      // readings in a row that the innovation gate refused
+    bool changeOfSurface(float height);
+    void shiftHeight(float by_m);
 
     // Internal / 内部
     void recomputeActiveMask();

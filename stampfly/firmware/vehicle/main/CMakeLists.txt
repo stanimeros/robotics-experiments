@@ -67,6 +67,8 @@ idf_component_register(
         sf_command
         sf_telemetry
         sf_logger
+        sf_robolink
+        sf_blackbox
         sf_notify
         sf_failsafe
         sf_takeoff_landing

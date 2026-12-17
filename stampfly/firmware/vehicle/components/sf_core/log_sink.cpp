@@ -51,6 +51,7 @@ const char* const kNoticeTag = "LogTask";
 constexpr uint64_t kMicrosecondsPerMillisecond = 1000;
 
 ConsoleRing     s_console_ring;                                 // lines waiting for the console / コンソールへの出力待ちの行
+LogRing<1024>   s_app_ring;                                     // lines for the phone app (sf_robolink), always fed
 WifiRing        s_wifi_ring;                                    // lines waiting for the WiFi capture / WiFi 取得への送信待ちの行
 bool            s_wifi_capture_active = false;                  // a capture is active; guarded by s_sink_lock / 取得が有効（s_sink_lock で守る）
 portMUX_TYPE    s_sink_lock = portMUX_INITIALIZER_UNLOCKED;     // guards both rings (any task, either core) / 両方のリングを守る（どのタスク・どのコアからでも）
@@ -82,6 +83,7 @@ void copyLineIntoRings(const char* line, size_t length, bool truncated)
     portENTER_CRITICAL_SAFE(&s_sink_lock);
     const uint32_t now_us = static_cast<uint32_t>(esp_timer_get_time());
     s_console_ring.push(line, length, now_us, truncated);
+    s_app_ring.push(line, length, now_us, truncated);
     if (s_wifi_capture_active) {
         s_wifi_ring.push(line, length, now_us, truncated);
     }
@@ -213,6 +215,15 @@ size_t takeWifiLine(char* text, size_t text_capacity, WifiLineInfo* info, size_t
         info->timestamp_us = stored.timestamp_us;
         info->truncated    = stored.truncated;
     }
+    portEXIT_CRITICAL_SAFE(&s_sink_lock);
+    return length;
+}
+
+size_t takeAppLine(char* text, size_t text_capacity)
+{
+    uint32_t dropped = 0;
+    portENTER_CRITICAL_SAFE(&s_sink_lock);
+    const size_t length = s_app_ring.pop(text, text_capacity, &dropped);
     portEXIT_CRITICAL_SAFE(&s_sink_lock);
     return length;
 }

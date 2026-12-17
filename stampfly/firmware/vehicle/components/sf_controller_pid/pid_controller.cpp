@@ -507,6 +507,16 @@ void PidController::observeLinks(const StateEstimate& state, const CommandSetpoi
     guide_watch_.observe(state.timestamp, guide_stamp_);
 }
 
+void PidController::followSurface(const StateEstimate& state)
+{
+    const float by = state.surface_shift - surface_shift_;
+    surface_shift_ = state.surface_shift;
+    if (by == 0.0f) return;
+    alt_setpoint_ += by;
+    guide_pos_[2] -= by;   // NED
+    if (phase_ == VerticalPhase::TakeoffClimb) takeoff_target_alt_ += by;
+}
+
 ControlOutput PidController::compute(
     const StateEstimate& state,
     const CommandSetpoint& setpoint,
@@ -531,6 +541,7 @@ ControlOutput PidController::compute(
     // 間、監視器が何も見られない）。ここでの再呼び出しは冪等で、compute() を直接呼ぶ側
     // （ホスト試験）も正しく動く。
     observeLinks(state, setpoint);
+    followSurface(state);
 
     // Vertical velocity for the descent without a ToF: advanced every armed cycle, in every phase.
     // ToF なしの降下のための鉛直速度: ARM 中は毎周期・全フェーズで進める。
@@ -2178,7 +2189,7 @@ void PidController::setGuidanceTarget(const GuidanceTarget& target,
         guide_mode_   = 1;
         guide_pos_[0] = target.position[0];
         guide_pos_[1] = target.position[1];
-        guide_pos_[2] = target.position[2];
+        guide_pos_[2] = target.position[2] - (surface_shift_ - target.surface_shift);   // the surface may have changed on the way
         guide_yaw_    = target.yaw;
         if (target.speed > 0.05f && target.speed <= 2.0f) {
             guide_speed_ = target.speed;

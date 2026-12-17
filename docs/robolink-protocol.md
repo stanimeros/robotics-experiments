@@ -7,6 +7,8 @@ device  <--BLE-->  iPhone app        (control and live telemetry)
 device  --WiFi-->  Mac                (firmware updates, StampFly black box: tools/pull_blackbox.py)
 ```
 
+StampFly (firmware 1.0): `stampfly/firmware/vehicle/components/sf_robolink`. Telemetry adds `mem` (free memory, KB).
+
 ## BLE GATT
 
 One service, four characteristics. UUID base `6e0fXXXX-7a1c-4b2e-9c3d-52a1f0e4b7d1`.

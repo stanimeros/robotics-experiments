@@ -41,12 +41,13 @@ namespace {
 // シンボル直参照は ApiTask を持たない emu ターゲットのリンクを壊す）。
 // 未登録ターゲットでは未対応として記録。
 static void (*g_api_inject_fn)(const char*) = nullptr;
+extern "C" void sf_robolink_command(const char* text);   // firmware sf_robolink: the phone app link
 extern "C" void sils_scenario_register_api_inject(void (*fn)(const char*))
 {
     g_api_inject_fn = fn;
 }
 
-enum class Channel { Rc, RcRamp, Key, Btn, Wind, Fault, Bias, Handle, Api, Cli, TofSilent, TofInvalid, TofDeadZone, TofOffline, Param, Battery, Baro, Surface };
+enum class Channel { Rc, RcRamp, Key, Btn, Wind, Fault, Bias, Handle, Api, App, Cli, TofSilent, TofInvalid, TofDeadZone, TofOffline, Param, Battery, Baro, Surface };
 
 // Which injector an "rc"-family event uses: the paired transmitter (rc), a
 // different non-paired one exercised AFTER bind (rc_foreign — crosstalk test), or
@@ -810,6 +811,14 @@ int sils_scenario_load(const char* path)
             if (!parse_quoted(rest, e.text)) { err(path, lineno, "api needs a quoted \"...\" string"); return -1; }
             e.ch = Channel::Api;
 
+        } else if (ch == "app") {
+            // app "<text>" — one phone-app command (docs/robolink-protocol.md: hb, c:takeoff, s:x,y,z,r, p:alt=0.6)
+            // into the firmware's RoboLink module, as the Bluetooth side would deliver it.
+            std::string rest;
+            std::getline(iss, rest);
+            if (!parse_quoted(rest, e.text)) { err(path, lineno, "app needs a quoted \"...\" string"); return -1; }
+            e.ch = Channel::App;
+
         } else if (ch == "cli") {
             // cli "<command line>" — run one firmware CLI command (the `stampfly>` console) as if typed:
             // the line is tokenized and dispatched to the REAL registered handler (esp_console_run semantics).
@@ -974,6 +983,10 @@ void sils_scenario_driver_task(void* /*arg*/)
                 }
                 break;
             }
+            case Channel::App:
+                sf_robolink_command(e.text.c_str());
+                sils_emu_record_note("app", e.text.c_str());
+                break;
             case Channel::Wind: {
                 // P7: apply the external wind force to the Plant. A gust pulse
                 // (dur_ms>0) holds the force, then reverts to zero so the controller

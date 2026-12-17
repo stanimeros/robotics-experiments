@@ -1097,7 +1097,9 @@ void StateTask(void* pvParameters)
             }
             prev_bound = bound;
             const sf::FlightState fs_now = g_state_manager.getState();
-            if (!bound &&
+            int32_t auto_pair = 0;
+            sf::params::get_int("comm.auto_pair", auto_pair);
+            if (auto_pair != 0 && !bound &&
                 g_state_manager.getPairingState() == sf::PairingState::NotPaired &&
                 (fs_now == sf::FlightState::IDLE_GROUND ||
                  fs_now == sf::FlightState::IDLE_HELD)) {   // ground or held

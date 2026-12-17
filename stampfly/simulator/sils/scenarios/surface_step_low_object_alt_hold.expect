@@ -1,5 +1,6 @@
 # surface_step_low_object_alt_hold.expect — ALT_HOLD over a LOW 0.12 m object (top 0.45 m) at about 1.0 m: must not climb away (KNOWN FAILURE, SILS reproduces the real climb)
 # ALT_HOLD で高さ約 1.0 m、低い 0.12 m の物体（上面 0.45 m）の上を通過: 上昇して逃げてはならない（既知の不合格。SILS が実機の上昇を再現する）
+# stampfly-neural-pilot: no longer a known failure — the surface change of the height filter (eskf_core.cpp changeOfSurface()) takes the object out; measured top 1.07 m.
 #
 # The requirement is the same as for the tripod scenarios (no climb away); this scenario fails it today. The decisive check
 # is `metric alt_max < 1.60 in 23.5 25.5`: the TRUE height (alt_max is -pos_z of the truth stream in lib/sfcli/commands/sils.py,
@@ -24,7 +25,6 @@
 # 上面 0.40 m では関係する（.scn の冒頭を参照）。
 # 離陸と ARM は 1 回だけ。その後 SILS の着陸（ToF が測れなくなったことによる。物体の約 1.2〜1.3 s 後に FLYING -> LANDING）が来て、機体は地上で
 # 終わる。他の検査は今も合格し、不合格は決め手の 1 行だけ。
-xfail: readings of a 0.45 m object inside the 0.5 m ToF test pull the estimated height and vertical velocity down; the floor readings are then rejected for good and the craft climbs at full thrust; firmware not fixed yet (simulation-policy backlog #28)
 exit 0
 log_contains any "Auto-takeoff complete"
 metric alt_max < 1.60 in 23.5 25.5      # does not climb away (measured 2.168 m: fails)

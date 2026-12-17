@@ -77,7 +77,7 @@ inline constexpr size_t kConsoleRingBytes = 4096;
 /// WiFi 用リングの大きさ [バイト]。送信側は 100 ms ごとに最大 kTextLogBytesPerPacket バイトのレコードを取り出す
 /// （data_stream_wire.hpp）ので、4 KB は最大の排出で約 4 パケット（400 ms）分で、ARM のバーストの数倍。送信側を
 /// 追い越すログの嵐は、隠さず数える。
-inline constexpr size_t kWifiRingBytes = 4096;
+inline constexpr size_t kWifiRingBytes = 1024;   // stampfly-neural-pilot: was 4096; the PC data stream (TelemetryTask) is not started
 
 using ConsoleRing = LogRing<kConsoleRingBytes>;
 using WifiRing    = LogRing<kWifiRingBytes>;
@@ -129,6 +129,10 @@ size_t takeWifiLine(char* text, size_t text_capacity, WifiLineInfo* info, size_t
 
 /// Lines the WiFi ring refused since the capture started, in total. / 取得開始以降に WiFi 用リングが断った行数の合計。
 uint32_t wifiDroppedTotal();
+
+/// Take the oldest line of the app ring (always fed, for the phone app link, sf_robolink). text must have room
+/// for kMaxLineBytes. Returns 0 when it is empty.
+size_t takeAppLine(char* text, size_t text_capacity);
 
 }  // namespace log_sink
 }  // namespace sf

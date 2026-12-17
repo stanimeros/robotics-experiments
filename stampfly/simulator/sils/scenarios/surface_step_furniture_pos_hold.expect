@@ -1,0 +1,8 @@
+# surface_step_furniture_pos_hold.expect — over 0.6 m furniture the craft keeps its height (moves under 0.12 m), never touches it
+exit 0
+log_contains any "Surface below changed: height -0."
+log_contains any "Surface below changed: height +0."
+log_absent  any "SILS surface: craft below the table top"
+metric alt_max < 0.97 in 19.0 34.5      # flew at about 0.85 m: at most 0.12 m up
+metric alt_min > 0.73 in 19.0 34.5      # at most 0.12 m down
+metric alt_max < 0.05 in 42.0 46.0      # landed

@@ -34,6 +34,9 @@
  * @design coding_and_education.md §2 — Bilingual comments               [OK]
  */
 
+#if __has_include("secrets.h")
+#include "secrets.h"   // untracked: WIFI_SSID, WIFI_PASSWORD
+#endif
 #include "comm.hpp"
 #include "data_types.hpp"
 #include "espnow_protocol.hpp"  // shared ControlPacket/PairingPacket SSOT (firmware/common/protocol)
@@ -128,6 +131,7 @@ static constexpr uint8_t kCommandSourceEspNow = 0;
 
 constexpr EventBits_t kWifiGotIpBit = BIT0;
 EventGroupHandle_t g_wifi_event_group = nullptr;
+volatile bool g_reconnect_pending = false;   // the STA dropped while armed: reconnect once disarmed
 
 void onIpEvent(void* /*arg*/, esp_event_base_t /*event_base*/,
                int32_t event_id, void* /*event_data*/)
@@ -149,7 +153,16 @@ void onWifiEvent(void* /*arg*/, esp_event_base_t /*event_base*/,
     if (event_id == WIFI_EVENT_AP_START && g_wifi_event_group != nullptr) {
         xEventGroupSetBits(g_wifi_event_group, kWifiGotIpBit);
     } else if (event_id == WIFI_EVENT_STA_DISCONNECTED) {
-        esp_wifi_connect();   // retry; paced by the WiFi stack / 再試行（ペースは WiFi スタック任せ）
+        if (g_wifi_event_group != nullptr) xEventGroupClearBits(g_wifi_event_group, kWifiGotIpBit);
+        // stampfly-neural-pilot: never (re)connect while armed. A connection attempt stalls the IMU pipeline
+        // for 10-60 ms (measured 2026-12-17: ControlTask "No IMU notification for 10ms — motors forced to
+        // zero", IMU period max 195 ms), which in flight would cut the motors. Retried once disarmed
+        // (wifiService(), CommTask).
+        if (sf::system_mode.latest().armed) {
+            g_reconnect_pending = true;
+        } else {
+            esp_wifi_connect();   // retry; paced by the WiFi stack / 再試行（ペースは WiFi スタック任せ）
+        }
     }
 }
 
@@ -745,6 +758,22 @@ void Comm::clearPairingFromNvs()
 // loadWifiCredsFromNvs — テレメトリ WiFi 資格情報、namespace "sf_wifi"
 // （CLI `wifi ssid/pass` コマンドが書き込む）。
 // -----------------------------------------------------------------------------
+// stampfly-neural-pilot: nothing set with the CLI `wifi ssid/pass` -> the network of the untracked
+// components/sf_comm/secrets.h (WIFI_SSID, WIFI_PASSWORD; gitignored), as the firmware before 1.0 did
+static bool wifiCredsFromSecrets(char* ssid, size_t ssid_len, char* pass, size_t pass_len)
+{
+#if __has_include("secrets.h")
+    std::strncpy(ssid, WIFI_SSID, ssid_len - 1);
+    ssid[ssid_len - 1] = '\0';
+    std::strncpy(pass, WIFI_PASSWORD, pass_len - 1);
+    pass[pass_len - 1] = '\0';
+    return ssid[0] != '\0';
+#else
+    (void)ssid, (void)ssid_len, (void)pass, (void)pass_len;
+    return false;
+#endif
+}
+
 bool Comm::loadWifiCredsFromNvs(char* ssid, size_t ssid_len,
                                 char* pass, size_t pass_len)
 {
@@ -753,7 +782,7 @@ bool Comm::loadWifiCredsFromNvs(char* ssid, size_t ssid_len,
 
     nvs_handle_t handle;
     if (nvs_open(kWifiNvsNamespace, NVS_READONLY, &handle) != ESP_OK) {
-        return false;   // never configured / 未設定
+        return wifiCredsFromSecrets(ssid, ssid_len, pass, pass_len);   // never configured / 未設定
     }
     size_t len = ssid_len;
     const esp_err_t ssid_err = nvs_get_str(handle, kWifiNvsKeySsid, ssid, &len);
@@ -761,7 +790,8 @@ bool Comm::loadWifiCredsFromNvs(char* ssid, size_t ssid_len,
     nvs_get_str(handle, kWifiNvsKeyPass, pass, &len);   // optional (open AP) / 任意
     nvs_close(handle);
 
-    return ssid_err == ESP_OK && ssid[0] != '\0';
+    if (ssid_err != ESP_OK || ssid[0] == '\0') return wifiCredsFromSecrets(ssid, ssid_len, pass, pass_len);
+    return true;
 }
 
 // =============================================================================
@@ -1049,6 +1079,20 @@ void Comm::initEspNow()
     }
 
     ESP_LOGI(TAG, "ESP-NOW initialized (broadcast peer registered)");
+}
+
+// stampfly-neural-pilot: the deferred reconnect (see onWifiEvent), called by CommTask
+void wifiService()
+{
+    if (g_reconnect_pending && !system_mode.latest().armed) {
+        g_reconnect_pending = false;
+        esp_wifi_connect();
+    }
+}
+
+bool wifiHasAddress()
+{
+    return g_wifi_event_group != nullptr && (xEventGroupGetBits(g_wifi_event_group) & kWifiGotIpBit) != 0;
 }
 
 }  // namespace sf

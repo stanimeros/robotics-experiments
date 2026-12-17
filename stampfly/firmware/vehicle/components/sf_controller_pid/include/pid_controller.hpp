@@ -264,6 +264,8 @@ private:
     float max_thrust_correction_ = 0.15f;  // [N] (= VEL_OUTPUT_MAX of the reference firmware)
     float stick_deadzone_ = 0.1f;
     float alt_setpoint_   = 0;       // [m] captured altitude (ALT_HOLD target)
+    float surface_shift_  = 0;       // [m] StateEstimate::surface_shift as of the last cycle
+    void  followSurface(const StateEstimate& state);   // moves the height targets when the surface below changes
     bool  capture_alt_    = false;   // capture alt_setpoint on the next ALT_HOLD compute
 
     // Throttle re-center gate. After an (auto-)takeoff or an

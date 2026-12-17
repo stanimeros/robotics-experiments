@@ -25,25 +25,31 @@ The PID stays on board: it is what the network is measured against, and it takes
    obstacles, come back and land.
 
 ### Status (2026-12-17)
-- **Position hold works** (PID, firmware 0.10.0): first flight stayed within 0.11 x 0.17 m for 18 s. Height is the weak spot.
-- **Firmware 0.10.1**: take-off only needs the drone still, not flat (up to 5 deg tilted); "level" is remembered and corrected in
-  flight. Not flown yet.
-- **Network p13**: in the simulator about 25% better than the PID over take-off, hold, move and landing, on 768 unseen flights,
-  with no crashes. It does **not** pass the acceptance test yet: it rolls on 28 cm after the stick is let go (PID 18) and goes
-  4.6 cm past the take-off height (PID 1.0).
-- **Firmware 0.11.0** carries p13 for a first try (app switch Network; PID at power-on): `firmware/src/nn_core.hpp` runs it every
-  loop before the motors, checked against training by `nn/nn_core_check.py`. Not flown yet.
-- **Next**: the two failed points (late braking, take-off overshoot).
+- **New firmware base, 1.0** ([`stampfly/`](stampfly/)): the makers' current StampFly firmware
+  ([stampfly_ecosystem](https://github.com/M5Fly-kanazawa/stampfly_ecosystem)), with our phone app link, black box, front
+  obstacle stop and update over WiFi added, and the furniture fix: over a couch or table the height now moves under 0.12 m
+  (was up to 0.5 m, or a fall into it, black box flights 6-8). Tested in its simulator (it runs the real firmware code):
+  169 of 175 test flights pass; the 6 others fail the same way on the makers' original code. On the drone (bench, motors
+  off, 2026-12-17): boots, WiFi and stampfly.local, the phone connects over Bluetooth, black box download, firmware update
+  over WiFi (22 s); 28 KB RAM free (it was 2 KB before trimming oversized stacks and buffers). **Not flown yet**: next a
+  props-off hop from the app, then a short tethered hop.
+- **Firmware before 1.0** (Arduino, in the git history up to 2026-12-17): position hold, network p13 on board (not flown).
+- **Network**: p18 (simulator before the furniture collisions were fixed) beats the PID on most measures but fails the
+  acceptance test on take-off overshoot. The network is not in firmware 1.0 yet: it is the next step, on the new
+  simulator.
 
 ## What we changed over the original firmware
-Original: **https://github.com/m5stack/M5StampFly**. The PID and all its gains are the original ones.
+Base: **https://github.com/M5Fly-kanazawa/stampfly_ecosystem** (the StampFly makers' firmware and simulator, MIT). Its
+PID, estimator, failsafes and tests are kept as they are. Ours, all tested in its simulator ([`stampfly/README.md`](stampfly/README.md)):
 
-- **Fixes:** the height sensor answered late, turns were read 16% short, a landing could cut the motors in mid-air.
-- **Flight:** the up/down buttons set the climb speed directly, the nose holds its direction, height is kept over furniture,
-  and take-off no longer overshoots.
-- **New:** position hold with the floor movement sensor, phone app over Bluetooth, failsafes and a front obstacle stop, a flight recorder, updates over WiFi, and the pilot network.
+- **Furniture:** an edge under the drone moves the height and its target together (method after
+  [tinyflight](https://github.com/hybridgroup/tinyflight)): it neither climbs over a couch nor drops off it.
+- **Phone app** over Bluetooth (the same protocol, the app is unchanged): Hop / Land / Kill, sticks, telemetry, the hop timer,
+  landing when the phone goes silent, the front obstacle stop.
+- **Black box** of every flight (25 Hz, last 12 flights), pulled over WiFi; **firmware update over WiFi**.
+- No pairing with the makers' joystick needed (`comm.auto_pair`).
 
-Settings and reasons: [docs/tuned-pid.md](docs/tuned-pid.md). Every firmware change: [firmware/README.md](firmware/README.md).
+The changes before 1.0, on the original M5Stack firmware: [docs/tuned-pid.md](docs/tuned-pid.md).
 
 ```
 phone app ──BLE──▶ drone (ESP32-S3) ──▶ 4 motors
@@ -57,17 +63,16 @@ phone app ──BLE──▶ drone (ESP32-S3) ──▶ 4 motors
 ## Layout
 | Folder | What |
 |---|---|
-| [`firmware/`](firmware/) | Drone firmware (PlatformIO): flight control, BLE link, failsafes, black box, the pilot network |
-| [`nn/`](nn/) | Simulator calibrated on the black box, PPO training of the pilot network |
+| [`stampfly/`](stampfly/) | Drone firmware 1.0 (ESP-IDF) and the simulator that runs it, from stampfly_ecosystem plus our changes |
+| [`nn/`](nn/) | Simulator calibrated on the black box, PPO training of the pilot network; `nn/core/` the network's code for the drone |
 | [`app/`](app/) | Flutter app: finds the drone over BLE, sticks, Hop / Land / Kill, live telemetry |
-| [`tools/`](tools/) | `pull_blackbox.py`: pulls the drone's recorded flights over WiFi into `logs/blackbox/vN/` |
+| [`tools/`](tools/) | `pull_blackbox.py`: pulls the drone's recorded flights over WiFi into `logs/blackbox/v11/` |
 | [`docs/`](docs/) | The RoboLink BLE protocol, and [what we changed over the original PID](docs/tuned-pid.md) |
 
 Flight logs, hardware notes and firmware backups stay local (gitignored).
 
 ## How it works
-1. **Black box.** The drone records every flight (25 Hz, plus a 2 s burst at ~170 Hz of the tilt dynamics) and serves
-   it over WiFi.
+1. **Black box.** The drone records every flight (25 Hz) and serves it over WiFi.
 2. **Simulator from the logs.** `nn/sim3d.py` models the drone (4 motors, roll/pitch/yaw, height, battery, air,
    hits) and contains the firmware's PID chain ported 1:1. Its numbers come from the logs: hover thrust vs battery,
    air turbulence, rotation strength and motor lag from the bursts, the restoring push when moving sideways.
@@ -83,11 +88,12 @@ Props off for first tests, then a short tether. The app's Kill button cuts the m
 the app's heartbeat stops, the battery is low, or it flies too high, and cuts the motors past 60° of tilt.
 
 ## Credits
-Firmware based on [m5stack/M5StampFly](https://github.com/m5stack/M5StampFly) (MIT, Kouhei Ito and M5Stack). Floor sensor axes
-and method from [hybridgroup/tinyflight](https://github.com/hybridgroup/tinyflight) (Apache 2.0), its register setup from the
-[Bitcraze PMW3901 driver](https://github.com/bitcraze/Bitcraze_PMW3901) (MIT).
+Firmware and its simulator: [M5Fly-kanazawa/stampfly_ecosystem](https://github.com/M5Fly-kanazawa/stampfly_ecosystem) (MIT,
+Kouhei Ito), see [`stampfly/LICENSE`](stampfly/LICENSE) and the sensor driver notices in
+[`stampfly/firmware/vehicle/NOTICE.md`](stampfly/firmware/vehicle/NOTICE.md). Furniture edge detection after
+[hybridgroup/tinyflight](https://github.com/hybridgroup/tinyflight) (Apache 2.0). The firmware before 1.0 was based on
+[m5stack/M5StampFly](https://github.com/m5stack/M5StampFly) (MIT, Kouhei Ito and M5Stack).
 
 ## License
 
-MIT, see [LICENSE](LICENSE). The firmware builds on M5Stack's StampFly firmware (MIT, see
-[`firmware/LICENSE`](firmware/LICENSE)), and `firmware/lib/bmi270` keeps Bosch Sensortec's license.
+MIT, see [LICENSE](LICENSE). `stampfly/` keeps its own MIT license and the sensor drivers' licenses (Bosch, ST).

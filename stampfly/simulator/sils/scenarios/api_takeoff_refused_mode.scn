@@ -22,6 +22,7 @@
 # モードが POS_HOLD のまま残っていれば、この ARM は使う人の手の下で自動離陸を始める（detailed_design.md §3.1、API 離陸の行）。
 #
 #  <t>  ch        <thr> <roll> <pitch> <yaw> <arm> <hold_ms> <rate_hz>
+   0    param      comm.auto_pair 1                                  # stampfly-neural-pilot: our fork does not pair by itself (flies from the phone app); this test is about pairing
    6000 api        "command"                                          # A: t=6 s — enter SDK mode (calibration done, pairing still open)
    +    api        "takeoff"                                          # B: ground mode -> POS_HOLD, ARM refused (pairing), mode restored
    8000 rc         2048  2048   2048    2048  0     3000      50      # C: t=8 s — the transmitter binds (first packet), disarmed 3 s

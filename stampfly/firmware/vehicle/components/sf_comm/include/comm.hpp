@@ -333,4 +333,10 @@ private:
 /// @return true if IP is acquired within the timeout, false otherwise.
 bool waitForWifiReady(uint32_t timeout_ms);
 
+/// stampfly-neural-pilot: retry a WiFi connection that dropped while armed, once disarmed (CommTask)
+void wifiService();
+
+/// The WiFi has an address (STA got one, or the SoftAP is up)
+bool wifiHasAddress();
+
 }  // namespace sf

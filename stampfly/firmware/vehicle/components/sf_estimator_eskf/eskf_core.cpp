@@ -233,6 +233,7 @@ void EskfCore::predict(const Vec3& accel_raw, const Vec3& gyro_raw, float dt)
     // Clocks of the flow-height window; saturating, so a long flight never overflows them.
     // フローの高さの窓の時計。飽和させるので、長い飛行でもあふれない。
     since_tof_s_     = (since_tof_s_     < kNeverS) ? since_tof_s_     + dt : kNeverS;
+    edge_age_s_      = (edge_age_s_      < kNeverS) ? edge_age_s_      + dt : kNeverS;
     since_release_s_ = (since_release_s_ < kNeverS) ? since_release_s_ + dt : kNeverS;
 
     // Flip re-acquisition timeout (flip-maneuver-plan.md §3.6): predict() runs every
@@ -608,6 +609,58 @@ void EskfCore::vectorUpdate3(const float H[3][N], const float innov[3], float R_
 // Observation Updates / 観測更新
 // =============================================================================
 
+// The height is what the ToF sees: above whatever is below. When the surface changes (flying onto a couch, or off it) the
+// drone has not moved, so the height is shifted to the new surface at once, with the speed unchanged, and the controller
+// moves its height target by the same amount (PidController::followSurface()). Nothing is remembered about the furniture, so
+// a missed edge moves the drone once and leaves no error behind.
+// Edge detection after tinyflight's altitude filter, checkStep() (https://github.com/hybridgroup/tinyflight,
+// pkg/estimator/altitude, Copyright The Hybrid Group and friends, Apache License 2.0), rewritten in C++ and changed: it moved
+// a remembered surface level, here height and target move.
+void EskfCore::shiftHeight(float by_m)
+{
+    pos_.z -= by_m;   // NED: up is negative
+    surface_shift_ += by_m;
+    ESP_LOGI(TAG, "Surface below changed: height %+.2f m, target moves with it", static_cast<double>(by_m));
+}
+
+bool EskfCore::changeOfSurface(float height)
+{
+    constexpr float kMaxGapS   = 0.15f;   // readings further apart are not compared
+    constexpr float kMinHeight = 0.15f;   // [m] not near the ground: lift-off and touchdown bumps
+    constexpr float kSigmas    = 4.0f;
+    constexpr uint8_t kRejectedInARow = 4;
+
+    const float level = height + pos_.z;
+    const float jump  = height - edge_height_;
+    const bool  fresh = edge_age_s_ < kMaxGapS;
+    edge_height_ = height;
+    edge_age_s_  = 0.0f;
+    if (cfg_.tof_edge_gate <= 0.0f || !fresh) {
+        edge_level_ = level;
+        return false;
+    }
+    const float step = level - edge_level_;
+    const float gate = fmaxf(cfg_.tof_edge_gate, kSigmas * sqrtf(edge_level_var_));
+    // The raw reading must jump too, or a wrong speed estimate would move the height and run away
+    if (height > kMinHeight && fabsf(step) > gate && fabsf(jump) > gate && step * jump > 0.0f) {
+        shiftHeight(step);
+        return true;
+    }
+    edge_level_ += 0.25f * step;
+    const float c = fminf(fabsf(step), 0.5f * gate);   // clipped: an edge must not widen the gate until it is missed
+    edge_level_var_ += 0.05f * (c * c - edge_level_var_);
+    // An edge that slipped through (it came during a gap): the innovation gate would refuse the floor for good, and the
+    // craft climbs away (surface_step_low_object_alt_hold.scn)
+    edge_rejected_ = fabsf(level) > cfg_.tof_innov_gate ? edge_rejected_ + 1 : 0;
+    if (edge_rejected_ >= kRejectedInARow) {
+        edge_rejected_ = 0;
+        edge_level_    = 0.0f;
+        shiftHeight(level);
+        return true;
+    }
+    return false;
+}
+
 void EskfCore::updateToF(float distance)
 {
     last_tof_ = ToFObservation{};   // not adopted until the sample passes every gate / 全判定を通るまで未採用
@@ -625,6 +678,8 @@ void EskfCore::updateToF(float distance)
 
     // Correct for tilt / 傾き補正
     float height = distance * cosf(euler.x) * cosf(euler.y);
+
+    if (!tof_gate_suspended_) changeOfSurface(height);   // shifts pos_.z, so the reading below fits again
 
     // H = [0,0,1, 0...0] (observes POS_Z)
     // H = [0,0,1, 0...0]（POS_Zを観測）

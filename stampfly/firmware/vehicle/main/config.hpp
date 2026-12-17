@@ -104,21 +104,21 @@ inline constexpr UBaseType_t PRIORITY_TELLO_STATE = 6; // Tello UDP:8890 state s
 // @design detailed_design.md §8 — RAM: 92KB total stacks              [OK]
 // =============================================================================
 
-inline constexpr uint32_t STACK_IMU       = 16384;
+inline constexpr uint32_t STACK_IMU       = 8192;   // stampfly-neural-pilot: was 16384; used 4452 on the ground (CLI `stack`, 2026-12-17)
 inline constexpr uint32_t STACK_CONTROL   = 8192;
 inline constexpr uint32_t STACK_STATE     = 4096;
-inline constexpr uint32_t STACK_OPTFLOW   = 8192;
+inline constexpr uint32_t STACK_OPTFLOW   = 4096;   // stampfly-neural-pilot: was 8192; used 2492 on the ground (CLI `stack`, 2026-12-17)
 inline constexpr uint32_t STACK_MAG       = 8192;
-inline constexpr uint32_t STACK_BARO      = 8192;
+inline constexpr uint32_t STACK_BARO      = 4096;   // stampfly-neural-pilot: was 8192; used 2116 on the ground (CLI `stack`, 2026-12-17)
 inline constexpr uint32_t STACK_COMM      = 4096;
-inline constexpr uint32_t STACK_TOF       = 8192;
+inline constexpr uint32_t STACK_TOF       = 5120;   // stampfly-neural-pilot: was 8192; used 2524 on the ground (CLI `stack`, 2026-12-17)
 inline constexpr uint32_t STACK_TELEMETRY = 4096;
 inline constexpr uint32_t STACK_POWER     = 4096;
 inline constexpr uint32_t STACK_BUTTON    = 4096;
 inline constexpr uint32_t STACK_NOTIFY    = 4096;
-inline constexpr uint32_t STACK_CLI       = 8192;
-inline constexpr uint32_t STACK_LOG       = 6144;   // writes the log sink to the console (printf needs ~1.5 KB) / ログシンクをコンソールへ書く（printf は約 1.5 KB 要る）
-inline constexpr uint32_t STACK_API       = 6144;   // Tello-style network API
+inline constexpr uint32_t STACK_CLI       = 4096;   // stampfly-neural-pilot: was 8192; used 2356 (CLITask) and 2268 (its console task) on the ground (CLI `stack`, 2026-12-17)
+inline constexpr uint32_t STACK_LOG       = 4096;   // stampfly-neural-pilot: was 6144; used 2668 on the ground (CLI `stack`, 2026-12-17)   // writes the log sink to the console (printf needs ~1.5 KB) / ログシンクをコンソールへ書く（printf は約 1.5 KB 要る）
+inline constexpr uint32_t STACK_API       = 5120;   // stampfly-neural-pilot: was 6144; used 2156 on the ground (CLI `stack`, 2026-12-17)   // Tello-style network API
 inline constexpr uint32_t STACK_TELLO_STATE = 4096; // Tello UDP:8890 state stream
 
 // =============================================================================

@@ -237,6 +237,16 @@ bool        g_have_client = false;
 // Guidance target bookkeeping — moves compose on the TARGET (Tello-style).
 // 誘導目標の帳簿 — 移動は「目標」に対して合成（Tello 流）。
 float g_target_ned[3] = {0, 0, 0};
+float g_target_surface = 0.0f;   // [m] StateEstimate::surface_shift that g_target_ned[2] belongs to
+
+// The surface below changed (furniture): the height target moves with the height, as in PidController::followSurface().
+// Without this the next command still carried the height above the floor, and the craft climbed to it above the couch.
+void followSurface()
+{
+    const float now = sf::estimate_state.latest().surface_shift;
+    g_target_ned[2] -= now - g_target_surface;   // NED
+    g_target_surface = now;
+}
 float g_target_yaw    = 0;
 bool  g_target_valid  = false;
 
@@ -378,7 +388,9 @@ void publishApiVerb(sf::ApiCmd verb, sf::FlightMode mode = sf::FlightMode::POS_H
 // publish する。
 void publishGuidanceYaw(float speed, float yaw_rad)
 {
+    followSurface();
     sf::GuidanceTarget t{};
+    t.surface_shift = g_target_surface;
     t.position[0] = g_target_ned[0];
     t.position[1] = g_target_ned[1];
     t.position[2] = g_target_ned[2];
@@ -541,6 +553,7 @@ void seedGuidance(float down_m, const float* hold_ned = nullptr)
     g_target_ned[0] = (hold_ned != nullptr) ? hold_ned[0] : est.position[0];
     g_target_ned[1] = (hold_ned != nullptr) ? hold_ned[1] : est.position[1];
     g_target_ned[2] = down_m;
+    g_target_surface = est.surface_shift;
     g_target_yaw    = estimateYaw(est);
     g_target_valid  = true;
     publishGuidance(g_default_speed);
@@ -766,6 +779,7 @@ void clampTargetAltitude()
 bool waitTargetReached(uint32_t timeout_ms)
 {
     return waitUntil(timeout_ms, [] {
+        followSurface();
         const sf::StateEstimate e = sf::estimate_state.latest();
         const float dn = e.position[0] - g_target_ned[0];
         const float de = e.position[1] - g_target_ned[1];
@@ -811,6 +825,7 @@ void cmdMove(float fwd_cm, float left_cm, float up_cm, float speed_mps)
     const float up_m   = up_cm * 0.01f;
 
     const float cy = cosf(g_target_yaw), sy = sinf(g_target_yaw);
+    followSurface();
     g_target_ned[0] += cy * fwd_m - sy * (-left_m);   // N (body y = right = -left)
     g_target_ned[1] += sy * fwd_m + cy * (-left_m);   // E
     g_target_ned[2] -= up_m;                          // D (up = -D)

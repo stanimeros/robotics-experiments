@@ -51,12 +51,13 @@ CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=4096
 
 # WiFi for ESP-NOW and telemetry
 # WiFi（ESP-NOWおよびテレメトリ用）
-CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=10
-CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=32
+CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=4   # stampfly-neural-pilot: was 10, RAM for Bluetooth (each 1.6 KB)
+CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=16
 CONFIG_ESP_WIFI_AMPDU_TX_ENABLED=n
 CONFIG_ESP_WIFI_AMPDU_RX_ENABLED=n
 CONFIG_ESP_WIFI_SOFTAP_SUPPORT=y
-CONFIG_ESP_WIFI_IRAM_OPT=y
+CONFIG_ESP_WIFI_IRAM_OPT=n   # stampfly-neural-pilot: was y; IRAM and DRAM are one pool on the S3, Bluetooth needs it
+CONFIG_ESP_WIFI_RX_IRAM_OPT=n
 
 # NVS for parameter persistence
 # NVS（パラメータ永続化用）
@@ -98,3 +99,26 @@ CONFIG_COMPILER_OPTIMIZATION_PERF=y
 # 1 周期の処理時間の平均が約 1.3 ms、32 KB と IRAM 配置（main/hot_iram.lf）では約 0.34 ms
 # （2026-11-21 実機・床の上・未 ARM）。代償は内蔵 RAM 16 KB。
 CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB=y
+
+# --- stampfly-neural-pilot: phone app link over Bluetooth LE (components/sf_robolink) ---
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
+CONFIG_BT_NIMBLE_ROLE_CENTRAL=n
+CONFIG_BT_NIMBLE_ROLE_OBSERVER=n
+CONFIG_BT_NIMBLE_SECURITY_ENABLE=n
+CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=247
+CONFIG_BT_NIMBLE_PINNED_TO_CORE_0=y
+# smaller Bluetooth buffers: one phone, short text messages (RAM is tight on the StampS3, no PSRAM)
+CONFIG_BT_NIMBLE_MSYS_1_BLOCK_COUNT=12
+CONFIG_BT_NIMBLE_ACL_BUF_COUNT=12
+CONFIG_BT_NIMBLE_LOG_LEVEL_WARNING=y
+
+# --- stampfly-neural-pilot: black box download and firmware update over WiFi (components/sf_blackbox) ---
+CONFIG_HTTPD_MAX_URI_LEN=64
+CONFIG_BT_CTRL_BLE_MAX_ACT=2
+CONFIG_BT_NIMBLE_GATT_MAX_PROCS=2
+CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=16
+CONFIG_MDNS_TASK_STACK_SIZE=3072
+# Bluetooth controller code from flash, not RAM (about 17 KB of RAM; Espressif option for memory-tight apps)
+CONFIG_BT_CTRL_RUN_IN_FLASH_ONLY=y

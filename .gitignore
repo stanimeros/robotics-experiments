@@ -20,3 +20,8 @@ firmware-backups/
 # Neural network outputs (plots from private logs, trained models)
 nn/out/
 pre-rewrite-history.bundle
+
+# ESP-IDF (stampfly/firmware/vehicle): generated config, downloaded components
+sdkconfig
+sdkconfig.old
+managed_components/

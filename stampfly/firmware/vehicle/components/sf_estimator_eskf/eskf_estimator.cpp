@@ -49,6 +49,7 @@ static EskfConfig loadConfigFromParams()
     params::get_float("eskf.obs.accel_att_lpf", cfg.accel_att_lpf_hz);
     params::get_float("eskf.bias.gyro_dev_max", cfg.bg_deviation_max);
     params::get_float("eskf.gate.tof_innov", cfg.tof_innov_gate);
+    params::get_float("eskf.gate.tof_edge", cfg.tof_edge_gate);
     params::get_float("eskf.gate.baro_innov", cfg.baro_innov_gate);
     params::get_float("eskf.gate.flow_clamp", cfg.flow_innov_clamp);
     {
@@ -312,6 +313,8 @@ StateEstimate EskfEstimator::convertState(uint32_t timestamp, const math::Vec3& 
 
     auto p = core_.getPosition();
     s.position[0] = p.x; s.position[1] = p.y; s.position[2] = p.z;
+
+    s.surface_shift = core_.surfaceShift();
 
     auto v = core_.getVelocity();
     s.velocity[0] = v.x; s.velocity[1] = v.y; s.velocity[2] = v.z;

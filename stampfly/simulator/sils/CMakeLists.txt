@@ -426,6 +426,7 @@ if(SILS_BUILD_EMU)
   # workshop 専用版は不要。
   # ---------------------------------------------------------------------------
   set(WS ${CMAKE_CURRENT_SOURCE_DIR}/../../firmware/workshop)
+  if(EXISTS ${WS}/main/workshop_main.cpp)  # not copied into this repo
 
   # Auto-bootstrap main/user_code.cpp from the Lesson 0 seed if absent — same
   # first-configure convenience as firmware/workshop/main/CMakeLists.txt (the
@@ -504,6 +505,7 @@ if(SILS_BUILD_EMU)
   # Same SNN switch as sf_cores above (these executables compile stock_hooks.cpp themselves).
   # 上の sf_cores と同じ SNN の切り替え（これらは stock_hooks.cpp を自前でコンパイルする）。
   target_compile_definitions(emu_workshop PRIVATE CONFIG_SF_ENABLE_SNN=1)
+  endif()
 endif()
 
 # -----------------------------------------------------------------------------

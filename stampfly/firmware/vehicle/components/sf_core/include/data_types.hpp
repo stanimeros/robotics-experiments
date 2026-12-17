@@ -159,6 +159,8 @@ struct StateEstimate {
     float gyro_bias[3];   // Gyro bias [rad/s]     / ジャイロバイアス
     float accel_bias[3];  // Accel bias [m/s²]     / 加速度バイアス
     float angular_rate[3];// Body rate [rad/s] FRD / 機体角速度（バイアス補正済み, gyro−bias）
+    float surface_shift;  // [m] how much the height has been shifted so far because the surface below changed (furniture),
+                          // summed. The height is always above what is below; targets must move by the same amount.
     float specific_force[3]; // Bias-corrected specific force [m/s²] body FRD / バイアス補正済みの加速度計測定値（機体FRD）
     uint8_t sensor_mask;  // Active sensor bitmask / 有効センサマスク
     uint32_t timestamp;   // [us]
@@ -1374,6 +1376,7 @@ struct SysidFreqResult {
 /// 追従）し、yaw はレート制限付き P ループで向く。Tello 風 API（ApiTask）と将来の
 /// Navigator が発行する。
 struct GuidanceTarget {
+    float surface_shift;  // [m] StateEstimate::surface_shift that position[2] belongs to
     float    position[3];   // target position [m] NED (mode 1) / 目標位置
     float    yaw;           // target yaw [rad]        (mode 1)  / 目標ヨー
     float    speed;         // approach speed [m/s]    (mode 1)  / 接近速度

@@ -104,6 +104,7 @@ void CommTask(void* pvParameters)
         // Refresh connection-state heartbeat (per-packet work runs in the sink).
         // 接続状態ハートビートを更新する（パケット毎の処理は sink で実行）。
         comm.update();
+        sf::wifiService();
 
         vTaskDelayUntil(&last_wake, kCommTaskPeriodTicks);
     }
