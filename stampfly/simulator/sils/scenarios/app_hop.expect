@@ -1,6 +1,0 @@
-# app_hop.expect — a 5 s hop lands by itself
-exit 0
-log_contains any "robolink: hover set to 5 s"
-log_contains any "robolink: hop complete: landing"
-order "Transition: TAKEOFF → FLYING" "robolink: hop complete: landing"
-metric alt_max < 0.05 in 18.0 26.0      # landed

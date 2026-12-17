@@ -1,189 +1,172 @@
 #!/usr/bin/env python3
-"""Pull StampFly black box flights over WiFi (the drone's CLI, TCP port 23) into logs/blackbox/ and decode them to CSV.
+"""Pull StampFly black box flights over WiFi into logs/blackbox/ and decode them to CSV.
 
-The drone must be on, parked, and on the same WiFi as the Mac (stampfly/firmware/vehicle: CLI `wifi ssid/pass`, or
-the untracked components/sf_comm/secrets.h). It keeps its last 12 flights (about 3 minutes each) in flash, so this
-works any time later, e.g. after flying outdoors without WiFi. Firmware 1.0.3 and later read over the CLI (`bb`,
-`bb get <slot>`; 1.0.0-1.0.2 had a web server that never started on battery). Format (stampfly/, black box format
-v12: stampfly/firmware/vehicle/components/sf_blackbox/blackbox.cpp); 1.0.0's v11 is still read (--decode). Flights
-of the firmware before 1.0 were decoded when they were pulled (logs/blackbox/v10 and older).
-
-Files go to logs/blackbox/v12/flight-NNNN.*: .bin (raw), .csv (25 Hz samples), -events.txt (log lines). A flight
-already pulled (same bytes) is skipped; a different flight under a number already taken is kept as flight-NNNN-b,
--c, ... Never overwrites. A flight that lost power before landing is kept as flight-NNNN-lost (v12 knows its
-number) or lost-<slot>-<hash>.
+The drone must be on, parked, and on the same WiFi as the Mac (src/secrets.h). It keeps the last
+~20 minutes of flights in flash, so this works any time later, e.g. after flying outdoors without WiFi.
+Files go to logs/blackbox/vN/flight-NNNN.*, one folder per record format (the drone restarts its flight
+numbers when the format changes). A flight already pulled (same bytes) is skipped; a different flight under a
+number already taken (e.g. after the drone's flash was wiped) is kept as flight-NNNN-b, -c, ... Never overwrites.
 Standard library only.
 
-    python3 tools/pull_blackbox.py --host 192.168.1.42   # the drone's address (or STAMPFLY_HOST)
+    python3 tools/pull_blackbox.py                 # from stampfly.local
+    python3 tools/pull_blackbox.py --host 192.168.1.42
     python3 tools/pull_blackbox.py --decode FILE   # re-decode a saved .bin
 
-Columns: t (s since arming); state (firmware FlightState) and mode (PARK / FLY / LAND, as before 1.0); alt, alt_ref
-(m, height above whatever is below, and its target); below_mm, front_mm (raw ToF); baro_alt_m (barometric height,
-floor zero); surface_m (sum of the height shifts made at furniture edges); vz (climb speed), vx, vy (speed forward,
-right, m/s); roll, pitch, yaw (deg); p, q, r (deg/s); az (specific force on body z, m/s^2, about -9.8 hovering);
-m_fr, m_rr, m_rl, m_fl (motor duty 0..1); stick_x, stick_y, stick_z, stick_r (app sticks -1..1); flow_dx, flow_dy,
-flow_q (floor sensor counts, quality); vbat (V); tof_ok, link, front_ok (0/1); v12 only: ctrl_period_ms,
-ctrl_busy_ms, imu_period_ms (the longest ControlTask / ImuTask loop interval and ControlTask busy time in the 40-80
-ms before the sample: 2.5 ms is normal, above 5 ms is a stall).
+Per flight: .bin (raw), .csv (25 Hz samples), -events.txt (log lines), and -fast.csv when the flight has a
+fast tilt burst (2 s at 200 Hz from the first roll/pitch/yaw stick move: rates, angles, motors, sticks).
+Columns that need a word: baro_alt_m is the height change since the first sample from pressure alone; below_mm / front_mm
+are the raw ToF readings; nn_t, nn_r, nn_p, nn_y the pilot network's thrust and roll/pitch/yaw push (-1..1), nn_ok its boot
+self-test, nn_us its run time, nn_on whether it was flying; loop_max_us the slowest loop since the previous sample; vz the climb
+speed the PID uses; flow_vx / flow_vy the speed over the floor (forward, right, m/s) from the floor sensor, flow_dx .. flow_pitch
+its raw counts and the turn over the same time (rad), flow_q the texture. Reads the current format only (v10, fw 0.9.10+); older flights were decoded when they were pulled.
+Format: firmware/src/blackbox.cpp.
 """
 import argparse
 import csv
-import base64
-import hashlib
-import os
+import json
 import pathlib
-import re
-import socket
 import struct
 import sys
-import time
+import urllib.request
+import zlib
 
-OUT_DIR = pathlib.Path(__file__).resolve().parent.parent / "logs" / "blackbox" / "v12"
-HEADER = struct.Struct("<4sHHHHIIIII16s16s")
-DATA_START = 256
-SAMPLE_V11 = struct.Struct("<IBBhhhhhhhhhhhhhhhhBBBBbbbbhhBH")
-SAMPLE = struct.Struct("<IBBhhhhhhhhhhhhhhhhBBBBbbbbhhBHHHH")   # v12: + ctrl_period, ctrl_busy, imu_period (0.1 ms)
-STATES = ["INIT", "IDLE_GROUND", "IDLE_HELD", "ARMED_GROUND", "TAKEOFF", "FLYING", "LANDING", "FLIP"]
-MODE_OF = {"INIT": "INIT", "IDLE_GROUND": "PARK", "IDLE_HELD": "PARK", "LANDING": "LAND"}
-COLUMNS = ["t", "state", "mode", "alt", "alt_ref", "below_mm", "front_mm", "baro_alt_m", "surface_m", "vz", "vx", "vy",
-           "roll", "pitch", "yaw", "p", "q", "r", "az", "m_fr", "m_rr", "m_rl", "m_fl",
-           "stick_x", "stick_y", "stick_z", "stick_r", "flow_dx", "flow_dy", "flow_q", "vbat", "tof_ok", "link", "front_ok",
-           "ctrl_period_ms", "ctrl_busy_ms", "imu_period_ms"]
-assert SAMPLE_V11.size == 53 and SAMPLE.size == 59, "must match Sample in blackbox.cpp"
+OUT_DIR = pathlib.Path(__file__).resolve().parent.parent / "logs" / "blackbox"
+HEADER = struct.Struct("<IHHHHIIII16s16sI")
+DATA_AT = 256  # the packed samples start here
+SAMPLE = struct.Struct("<IBBhhhhhhhhHBBBBbbbbhhhHhHHbbbbHHhhhhhhhBB")
+FAST_HDR = struct.Struct("<HHIII")  # header spare bytes: fast burst sample size, nominal Hz, count, t0 ms, t1 ms (0 before fw 0.4.4)
+FAST = struct.Struct("<hhhhhBBBBbbbB")  # p q r (deg/s*10), roll pitch (deg*100), 4 motors, sticks x y r (*100), mode
+FAST_COLUMNS = ["t", "mode", "p", "q", "r", "roll", "pitch", "m_fr", "m_fl", "m_rr", "m_rl", "stick_x", "stick_y", "stick_r"]
+MAGIC = 0x42424653
+BLOCK, BLOCK_HDR, BLOCK_MAGIC = 1024, struct.Struct("<HHHHI"), 0xB10C
+WIDTHS = [struct.calcsize("<" + c) for c in SAMPLE.format[1:]]  # bytes of each field
+MODES = {0: "INIT", 1: "CAL", 2: "FLY", 3: "PARK", 4: "LOG", 5: "LAND", 6: "FLIP"}
+COLUMNS = ["t", "mode", "link", "undervolt", "roll", "pitch", "yaw", "p", "q", "r", "alt", "alt_ref", "vbat",
+           "m_fr", "m_fl", "m_rr", "m_rl", "stick_x", "stick_y", "stick_z", "stick_r",
+           "ax", "ay", "az", "baro_pa", "baro_c", "baro_alt_m", "below_mm", "front_mm", "nn_t", "nn_r", "nn_p", "nn_y",
+           "nn_ok", "nn_us", "loop_max_us", "nn_on", "vz",
+           "flow_dx", "flow_dy", "flow_roll", "flow_pitch", "flow_vx", "flow_vy", "flow_q", "flow_n", "flow_good", "hold"]
+
+
+def unpack(data: bytes) -> tuple[list, int]:
+    """Samples from the packed blocks (firmware/src/bb_codec.hpp), and how many blocks were damaged."""
+    out, bad = [], 0
+    for at in range(0, len(data), BLOCK):
+        b = data[at:at + BLOCK]
+        magic, n, used, _, crc = BLOCK_HDR.unpack_from(b)
+        if magic != BLOCK_MAGIC or used > BLOCK or zlib.crc32(b[BLOCK_HDR.size:used]) != crc:
+            bad += 1
+            continue
+        pos = BLOCK_HDR.size + SAMPLE.size
+        cur = list(SAMPLE.unpack_from(b, BLOCK_HDR.size))
+        out.append(tuple(cur))
+        for _ in range(n - 1):
+            mask, nib = int.from_bytes(b[pos:pos + (len(WIDTHS) + 7) // 8], "little"), 2 * (pos + (len(WIDTHS) + 7) // 8)
+            cur[0] += 40
+            for k, w in enumerate(WIDTHS):
+                if not mask >> k & 1:
+                    continue
+                u = shift = 0
+                while True:
+                    g = b[nib // 2] >> (4 * (nib & 1)) & 15
+                    nib += 1
+                    u |= (g & 7) << shift
+                    shift += 3
+                    if g < 8:
+                        break
+                v = (cur[k] + (u >> 1 ^ -(u & 1))) & ((1 << 8 * w) - 1)
+                cur[k] = v - (1 << 8 * w) if SAMPLE.format[1 + k].islower() and v >> (8 * w - 1) else v
+            out.append(tuple(cur))
+            pos = (nib + 1) // 2
+    return out, bad
 
 
 def decode(raw: bytes, stem: pathlib.Path) -> str:
-    """Write stem.csv and stem-events.txt from one flight slot; returns a one-line summary."""
-    magic, version, sample_bytes, hz, _, flight, n_samples, n_events, data_bytes, heap, fw, _ = HEADER.unpack_from(raw)
-    finished = magic == b"SFBB" and data_bytes != 0xFFFFFFFF
-    if magic == b"SFBB" and (version, sample_bytes) not in ((11, 53), (12, 59)):
-        raise ValueError(f"format v{version} with {sample_bytes}-byte samples: this tool reads v11 / 53 and v12 / 59")
-    if magic != b"SFBB":
-        version = 11   # v11 without a header (lost power); v12 always has its fixed part
-    sample = SAMPLE if version == 12 else SAMPLE_V11
-    if not finished:  # lost power before landing: samples up to the first erased bytes, no events
-        n_samples, n_events, hz = (len(raw) - DATA_START) // sample.size, 0, 25
-    rows, pos = [], DATA_START
-    for _ in range(n_samples):
-        if pos + sample.size > len(raw):
-            break
-        v = sample.unpack_from(raw, pos)
-        pos += sample.size
-        if not finished and v[0] == 0xFFFFFFFF:
-            break
-        (t_ms, state, flags, alt, ref, below, front, baro, surface, vz, vx, vy, roll, pitch, yaw, p, q, r, az,
-         m1, m2, m3, m4, sx, sy, sz, sr, fdx, fdy, fq, vbat) = v[:31]
-        loop = [x / 10 for x in v[31:]] if version == 12 else ["", "", ""]
-        name = STATES[state] if state < len(STATES) else str(state)
-        rows.append([t_ms / 1000, name, MODE_OF.get(name, "FLY"), alt / 1000, ref / 1000, below, front, baro / 1000,
-                     surface / 1000, vz / 1000, vx / 1000, vy / 1000, roll / 100, pitch / 100, yaw / 100,
-                     p / 10, q / 10, r / 10, az / 100, m1 / 250, m2 / 250, m3 / 250, m4 / 250,
-                     sx / 100, sy / 100, sz / 100, sr / 100, fdx, fdy, fq, vbat / 1000,
-                     flags & 1, flags >> 1 & 1, flags >> 2 & 1] + loop)
-    with open(stem.with_suffix(".csv"), "w", newline="") as f:
+    magic, version, sample_size, rate, flags, seq, n, ev_len, t0, fw, spare, data_len = HEADER.unpack_from(raw)
+    fast_size, fast_rate, fast_n, fast_t0, fast_t1 = FAST_HDR.unpack_from(spare)
+    fast_dt = (fast_t1 - fast_t0) / 1000 / (fast_n - 1) if fast_n > 1 else 0.0
+    if magic != MAGIC or version != 10 or sample_size != SAMPLE.size:
+        raise ValueError(f"{stem}: not a current black box record (version {version})")
+    samples, bad = unpack(raw[DATA_AT:DATA_AT + data_len])
+    with stem.with_suffix(".csv").open("w", newline="") as f:
         w = csv.writer(f)
         w.writerow(COLUMNS)
-        w.writerows(rows)
-    events = []
-    for _ in range(n_events):
-        if pos + 5 > len(raw):
-            break
-        t_ms, length = struct.unpack_from("<IB", raw, pos)
-        events.append(f"{t_ms / 1000:8.2f}  {raw[pos + 5:pos + 5 + length].decode('utf-8', 'replace')}")
-        pos += 5 + length
-    stem.with_name(stem.name + "-events.txt").write_text("\n".join(events) + "\n")
-    seconds = rows[-1][0] if rows else 0.0
-    what = f"flight {flight}" if finished else f"flight {flight if magic == b'SFBB' else '?'}, not finished (lost power?)"
-    worst = max((max(row[-3], row[-1]) for row in rows if row[-3] != ""), default=None)
-    return f"{what}: {seconds:.0f} s at {hz} Hz, {len(events)} events, fw {fw.rstrip(b'\0').decode() if magic == b'SFBB' else '?'}" + \
-           (f", {heap // 1024} KB free memory" if finished and heap else "") + \
-           (f", loop max {worst:.1f} ms (control/IMU; 2.5 normal)" if worst is not None else "") + f" -> {stem.with_suffix('.csv')}"
-
-
-def free_stem(name: str, raw: bytes) -> pathlib.Path | None:
-    """Where to keep this flight: None if it is already there (same bytes), else a name not taken yet."""
-    for suffix in [""] + [f"-{c}" for c in "bcdefghijklmnopqrstuvwxyz"]:
-        stem = OUT_DIR / f"{name}{suffix}"
-        if not stem.with_suffix(".bin").exists():
-            return stem
-        if stem.with_suffix(".bin").read_bytes() == raw:
-            return None
-    raise RuntimeError(f"too many different flights named {name}")
-
-
-class Cli:
-    """The drone's CLI over TCP port 23: one command, its output lines (colour codes and prompts removed)."""
-
-    def __init__(self, host: str):
-        self.sock = socket.create_connection((host, 23), timeout=10)
-        self.buf = b""
-        time.sleep(0.5)
-        self.sock.settimeout(0.5)
-        try:
-            self.sock.recv(65536)   # the greeting
-        except socket.timeout:
-            pass
-
-    def run(self, command: str, until: str, timeout: float = 120.0) -> list[str]:
-        """Send command, return the lines up to (and with) the first one starting with until."""
-        self.sock.sendall((command + "\r\n").encode())
-        lines, end = [], time.time() + timeout
-        while time.time() < end:
-            while b"\n" in self.buf:
-                raw, self.buf = self.buf.split(b"\n", 1)
-                line = re.sub(r"\x1b\[[0-9;]*m", "", raw.decode("utf-8", "replace")).replace("stampfly> ", "").strip()
-                lines.append(line)
-                if line.startswith(until):
-                    return lines
-            try:
-                data = self.sock.recv(65536)
-            except socket.timeout:
-                continue
-            if not data:
-                break
-            self.buf += data
-        raise TimeoutError(f"no '{until}' after '{command}'")
+        p0 = None
+        for sample in samples:
+            (t, mode, fl, roll, pitch, yaw, p, q, r, alt, ref, mv, fr, fl_, rr, rl, sx, sy, sz, sr,
+             ax, ay, az, baro, baro_c, below_mm, front_mm, *nn, nn_us, loop_us, vz,
+             fdx, fdy, fr_, fp_, fvx, fvy, fq, fn) = sample
+            pa = 80000 + baro / 2 if baro else None
+            p0 = p0 or pa
+            w.writerow([f"{(t - t0) / 1000:.2f}", MODES.get(mode, mode), fl & 1, (fl >> 1) & 1,
+                        roll / 100, pitch / 100, yaw / 100, p / 10, q / 10, r / 10, alt / 1000, ref / 1000,
+                        mv / 1000, fr, fl_, rr, rl, sx / 100, sy / 100, sz / 100, sr / 100,
+                        ax / 1000, ay / 1000, az / 1000, pa or "", baro_c / 100,
+                        f"{44330 * (1 - (pa / p0) ** 0.1903):.3f}" if pa else "", below_mm, front_mm,
+                        *[x / 100 for x in nn], (fl >> 2) & 1, nn_us, loop_us, (fl >> 3) & 1, vz / 1000,
+                        fdx, fdy, fr_ / 10000, fp_ / 10000, fvx / 1000, fvy / 1000, fq, fn & 127, fn >> 7, (fl >> 4) & 1])
+    events = raw[DATA_AT + data_len:][:ev_len].decode("utf-8", "replace")
+    # Event lines carry the drone's millis(); make them relative to the first sample like the CSV
+    lines = []
+    for line in events.splitlines():
+        ms, _, text = line.partition(" ")
+        lines.append(f"{(int(ms) - t0) / 1000:8.2f}  {text}" if ms.isdigit() else line)
+    stem.with_name(stem.name + "-events.txt").write_text("\n".join(lines) + "\n")
+    fast = ""
+    if fast_n and fast_size == FAST.size:
+        base = DATA_AT + data_len + ev_len
+        with stem.with_name(stem.name + "-fast.csv").open("w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(FAST_COLUMNS)
+            for i in range(fast_n):
+                p_, q_, r_, roll, pitch, fr, fl_, rr, rl, sx, sy, sr, mode = FAST.unpack_from(raw, base + i * FAST.size)
+                w.writerow([f"{(fast_t0 - t0) / 1000 + i * fast_dt:.4f}", MODES.get(mode, mode), p_ / 10, q_ / 10,
+                            r_ / 10, roll / 100, pitch / 100, fr, fl_, rr, rl, sx / 100, sy / 100, sr / 100])
+        fast = f", fast tilt burst {fast_n * fast_dt:.1f} s at {1 / fast_dt:.0f} Hz"
+    cut = "".join(text for bit, text in ((1, ", a gap: flash was too slow"), (2, ", end missing: storage full"),
+                                         (4, ", power lost: no log lines")) if flags & bit)
+    cut += f", {bad} damaged blocks skipped" if bad else ""
+    return f"flight {seq}: {n / rate:.0f} s at {rate} Hz, fw {fw.rstrip(b'\0').decode()}{cut}{fast}"
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--host", default=os.environ.get("STAMPFLY_HOST"), help="the drone's IP address")
+    parser.add_argument("--host", default="stampfly.local")
     parser.add_argument("--decode", type=pathlib.Path, help="decode a saved .bin instead of downloading")
     args = parser.parse_args()
+
     if args.decode:
         print(decode(args.decode.read_bytes(), args.decode.with_suffix("")))
         return
-    if not args.host:
-        sys.exit("--host <the drone's IP> (or STAMPFLY_HOST): shown at boot on USB, or by your router")
+
+    base = f"http://{args.host}"
     try:
-        cli = Cli(args.host)
-        status = cli.run("bb", "flights :", timeout=20)
-    except OSError as e:
-        sys.exit(f"cannot reach the drone's CLI at {args.host}:23: {e} (on, parked, same WiFi?)")
-    print("\n".join(line for line in status if line.startswith(("recorder", "flights"))))
-    flights = []
-    for line in status:
-        m = re.match(r"slot\s+(\d+): flight (\d+), (\d+) bytes, (finished|not finished)", line)
-        if m:
-            flights.append({"slot": int(m[1]), "n": int(m[2]), "bytes": int(m[3]), "finished": m[4] == "finished"})
-    flights.sort(key=lambda f: (f["n"] == 0, f["n"]))
+        with urllib.request.urlopen(base + "/", timeout=10) as r:
+            index = json.load(r)
+    except Exception as e:  # noqa: BLE001 - one message for every way the drone can be unreachable
+        sys.exit(f"cannot reach the drone at {base}: {e}\n(on, parked, same WiFi? 503 means it is flying or busy)")
+
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    for f in flights:
-        lines = cli.run(f"bb get {f['slot']}", "BB END", timeout=300)
-        start = next(i for i, line in enumerate(lines) if line.startswith("BB ") and not line.startswith("BB END"))
-        raw = base64.b64decode("".join(lines[start + 1:-1]))
-        if len(raw) != f["bytes"]:
-            print(f"slot {f['slot']}: got {len(raw)} of {f['bytes']} bytes, skipped (try again)")
+    flights = index.get("flights", [])
+    print(f"drone fw {index.get('fw')}, {len(flights)} flights stored")
+    for fl in sorted(flights, key=lambda f: f["seq"]):
+        with urllib.request.urlopen(f"{base}/flight?seq={fl['seq']}", timeout=60) as r:
+            raw = r.read()
+        if len(raw) != fl["bytes"]:
+            print(f"flight {fl['seq']}: short download ({len(raw)} of {fl['bytes']} bytes), skipped")
             continue
-        if f["n"]:
-            name = f"flight-{f['n']:04d}" + ("" if f.get("finished", True) else "-lost")
-        else:
-            name = f"lost-{f['slot']}-{hashlib.sha1(raw).hexdigest()[:6]}"
-        stem = free_stem(name, raw)
-        if stem is None:
-            continue
+        version = HEADER.unpack_from(raw)[1]
+        folder = OUT_DIR / f"v{version}"
+        folder.mkdir(exist_ok=True)
+        stem, suffix = None, ""
+        for suffix in [""] + [f"-{c}" for c in "bcdefghijklmnopqrstuvwxyz"]:
+            stem = folder / f"flight-{fl['seq']:04d}{suffix}"
+            if not stem.with_suffix(".bin").exists() or stem.with_suffix(".bin").read_bytes() == raw:
+                break
+        if stem.with_suffix(".bin").exists():
+            continue  # already pulled
         stem.with_suffix(".bin").write_bytes(raw)
-        print(decode(raw, stem))
+        print(decode(raw, stem), "->", stem.with_suffix(".csv").relative_to(OUT_DIR.parent.parent))
 
 
 if __name__ == "__main__":

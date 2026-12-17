@@ -1,8 +1,5 @@
 # PID flight settings (firmware 0.9.6)
 
-**History:** this is the firmware before 1.0 (Arduino, on M5Stack's original code; in the git history up to 2026-12-17).
-Firmware 1.0 is the makers' newer firmware with our changes: [`stampfly/README.md`](../stampfly/README.md).
-
 Original code: **https://github.com/m5stack/M5StampFly** (compared against its commit `2b96752`). This is the PID to beat with
 the pilot network: the original PID and gains, plus the few changes below that made a big difference. Compared on
 the drone on 2026-12-16: 0.9.5 (the maker's behaviour, only bug fixes) flew clearly worse (black box v7 flight 1).

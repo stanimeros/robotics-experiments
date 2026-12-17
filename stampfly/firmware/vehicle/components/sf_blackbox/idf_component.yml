@@ -1,3 +1,0 @@
-## stampfly.local on the WiFi (tools/pull_blackbox.py and the firmware update find the drone by name)
-dependencies:
-  espressif/mdns: "^1.8.0"

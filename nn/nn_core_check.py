@@ -1,4 +1,4 @@
-"""Flies the drone's own network code (nn/core/nn_core.hpp, compiled here) in the simulator. Run before flashing a network.
+"""Flies the drone's own network code (firmware/src/nn_core.hpp, compiled here) in the simulator. Run before flashing a network.
 
     .venv/bin/python nn_core_check.py out/NAME.zip      # the network that was exported to the firmware
 
@@ -23,7 +23,7 @@ if LOOP != 330:  # the drone: 2.5 ms a loop, 16 loops then a stop of 8, 8 or 12.
     sim.DT, S.LOOP_HZ, S.PAUSE_EVERY, S.PAUSE_LOOPS, S.FLOW_EVERY = 1 / LOOP, LOOP, 19, (3, 3, 5), 7
 import rl_pilot as R  # noqa: E402
 
-SRC = pathlib.Path(__file__).resolve().parent / "core"   # the network code for the firmware (stampfly/ gets it with the PPO step)
+SRC = pathlib.Path(__file__).resolve().parent.parent / "firmware" / "src"
 F = ctypes.c_float
 NAMES = "take_alt stick_z stick_r roll_ref pitch_ref roll pitch yaw p q r z vz below volt push vel0 vel1 err0 err1".split()
 GLUE = """#include "nn_core.hpp"

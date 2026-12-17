@@ -1,6 +1,0 @@
-# app_linkloss.expect — the heartbeat stops at 15 s: auto land
-exit 0
-log_contains any "robolink: auto land: link lost"
-order "robolink: auto land: link lost" "Transition: LANDING → IDLE_GROUND"
-metric alt_min > 0.35 in 11.0 15.0      # flying until the link is lost
-metric alt_max < 0.05 in 22.0 30.0      # landed
