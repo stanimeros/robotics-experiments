@@ -291,7 +291,7 @@ class Pilot:
         self.brake_t = np.where(released, 0.0, self.brake_t + dt)
         self.braking = ~pressing & (self.braking | released) & ~((np.abs(s.vz_est_n) < 0.05) | (self.brake_t > 400 * DT))
         self.was_press = pressing
-        low = (s.z_est < 0.25) & (s.stick > -0.2)
+        low = (s.below < 0.25) & (s.stick > -0.2)
         following = self.following = pressing | self.braking | low
         self.z_hold = np.where(following, s.z_est, np.where(arrived, s.take_alt, self.z_hold))
         vz_cmd = np.where(low, np.maximum(s.vz_cmd, 0.15), s.vz_cmd)
@@ -357,17 +357,17 @@ MILD = 0.3  # difficulty of the "normal" stage: the problems are there, but smal
 
 
 def apply_issues(s, m, d, rng):
-    """The problems from the logs. Tired batteries are normal flying: always in full. The rest at difficulty d (0 = clean drone,
-    1 = full), fewer and smaller when mild: see the table in the README."""
+    """The problems from the logs at difficulty d: 0 = clean drone, MILD = normal flying (some battery sag, some air, a nudge by
+    hand), 1 = extreme (kicks, a weak motor, tired battery, strong air). See the table in the README."""
     k = m.sum()
     if k == 0:
         return
-    s.r_bat[m] *= rng.uniform(1, 1.5, k)                                        # battery sags harder (real: <= 1.5x)
-    s.v_oc[m] = np.where(rng.random(k) < 0.3, rng.uniform(3.5, 3.65, k), s.v_oc[m])  # tired battery (real flights to 3.43 V loaded)
-    s.hit_k = d                                                                 # kicks
+    s.hit_k = d                                                                 # nudges .. kicks
     if d <= 0:
         return
-    weak = rng.random(k) < 0.25 * d  # one weak motor (damaged prop, hair): 75-90% when full
+    s.r_bat[m] *= rng.uniform(1, 1 + 0.5 * d, k)                                # battery sags harder (real: <= 1.5x)
+    s.v_oc[m] = np.where(rng.random(k) < 0.3 * d, rng.uniform(3.5, 3.65, k), s.v_oc[m])  # tired battery (real flights to 3.43 V loaded)
+    weak = rng.random(k) < 0.25 * max(0.0, d - MILD) / (1 - MILD)  # extreme only: one weak motor (damaged prop, hair), 75-90% when full
     km = s.k_mot[m]
     idx = rng.integers(0, 4, k)
     km[np.arange(k)[weak], idx[weak]] *= 1 - d * rng.uniform(0.1, 0.25, weak.sum())
@@ -519,7 +519,7 @@ class Curriculum(BaseCallback):
         return True
 
 
-# Two trainings (the user's plan, 2026-12-17): first normal flying (furniture, tired batteries, late sensors, the rest mild), then
+# Two trainings (the user's plan, 2026-12-17): first normal flying (furniture, battery, air, a nudge by hand), then
 # the extreme one continues from that network (train --stage extreme --start NORMAL.zip). Until p17 all came at once.
 STAGE_D = {"normal": (0.0, MILD), "extreme": (MILD, 1.0)}
 STAGE_TESTS = {"normal": ("randomised drones", "normal flying"), "extreme": ("+ weak motor / sag / calibration / air", "+ hits")}
@@ -975,9 +975,12 @@ def accept(path, seeds=(101, 102, 103), n=128, stage="extreme"):
     jobs = {ctl: [dict(ctl=ctl, n=n, seed=sd, lag=HEIGHT_LAG, **SCENARIOS[k], **kw) for sd in seeds for k in ("randomised drones", STAGE_TESTS[stage][1])]
             for ctl, kw in (("pid", {}), ("nn", dict(w=w, delay=DELAY)))}
     # it trains on 18 s flights: 2 minutes must not bring out anything new
-    long = dict(ctl="nn", n=64, seed=201, w=w, delay=DELAY, lag=HEIGHT_LAG, seconds=130, land_at=120, **SCENARIOS["randomised drones"])
+    # (with furniture that can be hit the PID crashes too now and then: no more than it does)
+    long = [dict(ctl=ctl, n=64, seed=sd, lag=HEIGHT_LAG, seconds=130, land_at=120, **SCENARIOS["randomised drones"], **kw)
+            for ctl, kw in (("pid", {}), ("nn", dict(w=w, delay=DELAY))) for sd in (201, 202, 203)]
     f = farm.Farm()
-    far, *done = f.runs([long] + jobs["pid"] + jobs["nn"])
+    done = f.runs(long + jobs["pid"] + jobs["nn"])
+    far, done = [{k: sum(r[k] for r in rs) for k in ("crashes", "landed")} for rs in (done[:3], done[3:6])], done[6:]
     f.close()
     for ctl, rs in (("pid", done[:len(jobs["pid"])]), ("nn", done[len(jobs["pid"]):])):
         res[ctl] = {k: float(np.nanmean([r[k] for r in rs])) for k, _, _ in GOALS}
@@ -1001,8 +1004,8 @@ def accept(path, seeds=(101, 102, 103), n=128, stage="extreme"):
             better.append(label)
             mark = "better"
         print(f"{label + ', ' + unit:30s}{p[k]:8.2f}{q[k]:9.2f}  {mark}")
-    print(f"{'2-minute flights, of 64':30s}{'':8s}{far['landed']:9d}  landed, {far['crashes']} crashed, height error {far['height']:.1f} cm")
-    ok = (far["landed"] == 64) and q["crashes"] <= p["crashes"] and q["down"] >= p["down"] and not worse and (rel <= 1.02).all() and rel.mean() <= 0.9
+    print(f"{'2-minute flights, of 192':30s}{far[0]['landed']:8d}{far[1]['landed']:9d}  landed ({far[0]['crashes']} and {far[1]['crashes']} crashed)")
+    ok = far[1]["landed"] >= far[0]["landed"] and far[1]["crashes"] <= far[0]["crashes"] and q["crashes"] <= p["crashes"] and q["down"] >= p["down"] and not worse and (rel <= 1.02).all() and rel.mean() <= 0.9
     print("PASS" if ok else "FAIL: do not put it on the drone")
     return ok
 

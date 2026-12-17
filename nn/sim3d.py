@@ -68,7 +68,7 @@ VZ_LATE = (0.08, 0.15)  # s, on top of the height's lag, whenever lag_range is s
 # of them) by the slower check (SURF_SLOW), a smaller one never: the drone follows it.
 # The furniture can be hit (until p16 the drone fell through it): also for a moment after leaving it, half the time, still
 # being next to its edge. v10 flights 6 and 7 fell back onto the couch they had just left.
-SURF_H, SURF_LEFT, SURF_EVERY, SURF_SMALL = (0.08, 0.6), 0.1, 4.0, 0.15
+SURF_H, SURF_LEFT, SURF_EVERY, SURF_SMALL = (0.08, 0.6), 0.1, 10.0, 0.15  # every 10 s (until p18 4: far more than a room)
 SURF_SHARP, SURF_FAST, SURF_SLOW = 0.7, (0.02, 0.08), (0.1, 0.5)
 SURF_BESIDE = (0.2, 0.8)  # s beside the edge
 # Floor sensor (PMW3901, firmware flow.cpp): a speed over the floor every FLOW_EVERY loops, FLOW_LATE loops old, scale and
@@ -355,8 +355,9 @@ class Sim3D(sim.Sim):
 
     @property
     def below(self):
-        """The bottom ToF's own distance (firmware: Clearance), without what is left of wrong steps in the height."""
-        return self.z_est - self.surf_err
+        """The bottom ToF's own distance to whatever is below (firmware: Clearance). z_est and the target stay in room height
+        here: the firmware moves both together at an edge, and only their difference reaches the pilot."""
+        return self.z_est - self.surf_err - self.surf
 
     def _surfaces(self, dt):
         """Fly over edges: onto something, then off it again. Only in free flight (phase 1 of the end-to-end episodes)."""

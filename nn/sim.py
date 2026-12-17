@@ -113,9 +113,9 @@ class Sim:
             self.stick[new] = s
             self.stick_left[new] = np.where(s == 0, self.rng.uniform(1, 3, k), self.rng.uniform(0.3, 1.5, k))
         # climbing past the limits stops (firmware: ALT_REF_CAP / CLEARANCE_MIN)
-        vz_cmd = PILOT_VZ * self.stick
-        vz_cmd = np.where((self.z_est >= Z_MAX) & (vz_cmd > 0), 0, vz_cmd)
-        vz_cmd = np.where((self.z_est <= Z_MIN) & (vz_cmd < 0), 0, vz_cmd)
+        vz_cmd, below = PILOT_VZ * self.stick, getattr(self, "below", self.z_est)
+        vz_cmd = np.where((below >= Z_MAX) & (vz_cmd > 0), 0, vz_cmd)
+        vz_cmd = np.where((below <= Z_MIN) & (vz_cmd < 0), 0, vz_cmd)
         self.stick = np.where(vz_cmd == 0, 0.0, self.stick)
         self.vz_cmd = vz_cmd
 
@@ -156,7 +156,7 @@ class FirmwarePID:
         self.alt_ref = np.where(moving, z, self.alt_ref)
         self.alt.reset(moving)
         # Limits: closer than CLEARANCE_MIN_M to the floor and not held down -> climb back
-        low = (z < 0.25) & (stick > -0.2) & ~np.asarray(landing)
+        low = (getattr(sim, "below", z) < 0.25) & (stick > -0.2) & ~np.asarray(landing)
         zref = np.where(landing, -0.15, np.where(low, np.maximum(zref, 0.15), zref))
         self.alt_ref = np.where(low, np.maximum(self.alt_ref, z), self.alt_ref)
         cmd = t0 + self.zdot.update(zref - vz, dt)
