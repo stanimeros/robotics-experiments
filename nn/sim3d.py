@@ -406,7 +406,7 @@ class Sim3D(sim.Sim):
                                              -self.rng.uniform(2, 5, k))
                 self.hit_left[new] = np.where(kick, 0.05, 0.15)
                 self.hit_next[new] = self.rng.exponential(sim.HIT_EVERY, k)
-            a += np.where(self.hit_left > 0, self.hit_acc, 0.0)
+            a += np.where(self.hit_left > 0, self.hit_acc, 0.0) * getattr(self, "hit_k", 1.0)  # hit_k: how hard, 1 = full
             self.hit_left -= h
         self.vz += a * h
         self.z += self.vz * h

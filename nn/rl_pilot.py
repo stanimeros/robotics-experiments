@@ -353,18 +353,25 @@ class Pilot:
                                  (fr + rl - fl - rr) / 4 / LIM_Y], 1), -1, 1)
 
 
+MILD = 0.3  # difficulty of the "normal" stage: the problems are there, but small
+
+
 def apply_issues(s, m, d, rng):
-    """The problems from the logs, at difficulty d (0 = clean drone, 1 = full): see the table in the README."""
+    """The problems from the logs. Tired batteries are normal flying: always in full. The rest at difficulty d (0 = clean drone,
+    1 = full), fewer and smaller when mild: see the table in the README."""
     k = m.sum()
-    if k == 0 or d <= 0:
+    if k == 0:
         return
-    weak = rng.random(k) < 0.25 * d  # one weak motor (damaged prop, hair): 75-90%
+    s.r_bat[m] *= rng.uniform(1, 1.5, k)                                        # battery sags harder (real: <= 1.5x)
+    s.v_oc[m] = np.where(rng.random(k) < 0.3, rng.uniform(3.5, 3.65, k), s.v_oc[m])  # tired battery (real flights to 3.43 V loaded)
+    s.hit_k = d                                                                 # kicks
+    if d <= 0:
+        return
+    weak = rng.random(k) < 0.25 * d  # one weak motor (damaged prop, hair): 75-90% when full
     km = s.k_mot[m]
     idx = rng.integers(0, 4, k)
-    km[np.arange(k)[weak], idx[weak]] *= rng.uniform(0.75, 0.9, weak.sum())
+    km[np.arange(k)[weak], idx[weak]] *= 1 - d * rng.uniform(0.1, 0.25, weak.sum())
     s.k_mot[m] = km
-    s.r_bat[m] *= rng.uniform(1, 1 + 0.5 * d, k)                                # battery sags harder (real: <= 1.5x)
-    s.v_oc[m] = np.where(rng.random(k) < 0.3 * d, rng.uniform(3.5, 3.65, k), s.v_oc[m])  # tired battery (real flights to 3.43 V loaded)
     s.off_r[m] = np.radians(rng.uniform(-2, 2, k) * d)                          # level calibration error
     s.off_p[m] = np.radians(rng.uniform(-2, 2, k) * d)
     s.air_sd[m] *= rng.uniform(0.5, 1 + d, k)                                   # air
@@ -395,7 +402,7 @@ class PilotEnv(VecEnv):
     def _reset(self, m):
         self.s.reset(m)
         apply_issues(self.s, m, self.difficulty, self.rng)
-        self.s.hits = self.difficulty >= 0.5
+        self.s.hits = self.difficulty > 0  # as hard as the difficulty (hit_k)
         e2e_start(self.s, m, self.rng)
         self.s.pilot()
         e2e_sticks(self.s)
@@ -501,15 +508,21 @@ class DelayRamp(BaseCallback):
 
 
 class Curriculum(BaseCallback):
-    """Problems ramp in from 0 to full over the first 60% of training."""
+    """Problems ramp in over the first 60% of training: up to MILD in the normal stage, from there to full in the extreme one."""
 
-    def __init__(self, total):
+    def __init__(self, total, stage):
         super().__init__()
-        self.total = total
+        self.total, (self.lo, self.hi) = total, STAGE_D[stage]
 
     def _on_step(self):
-        self.training_env.difficulty = min(1.0, self.num_timesteps / (0.6 * self.total))
+        self.training_env.difficulty = self.lo + (self.hi - self.lo) * min(1.0, self.num_timesteps / (0.6 * self.total))
         return True
+
+
+# Two trainings (the user's plan, 2026-12-17): first normal flying (furniture, tired batteries, late sensors, the rest mild), then
+# the extreme one continues from that network (train --stage extreme --start NORMAL.zip). Until p17 all came at once.
+STAGE_D = {"normal": (0.0, MILD), "extreme": (MILD, 1.0)}
+STAGE_TESTS = {"normal": ("randomised drones", "normal flying"), "extreme": ("+ weak motor / sag / calibration / air", "+ hits")}
 
 
 def pid_errors():
@@ -519,12 +532,12 @@ def pid_errors():
 
 
 class KeepBest(BaseCallback):
-    """Every `every` steps: fly the hardest scenarios in the sim and save the network if it is the best so far.
+    """Every `every` steps: fly the stage's scenarios in the sim and save the network if it is the best so far.
     PPO can get worse with more training (h4L collapsed after 8M steps), so the end of a run is not the result."""
 
-    def __init__(self, every, path, farm_):
+    def __init__(self, every, path, farm_, stage):
         super().__init__()
-        self.farm = farm_
+        self.farm, self.stage = farm_, stage
         self.every, self.path, self.next, self.best = every, path, every, None
 
     def _on_step(self):
@@ -533,7 +546,7 @@ class KeepBest(BaseCallback):
         while self.next <= self.num_timesteps:
             self.next += self.every
         w = policy_weights(self.model.policy)
-        hard = [SCENARIOS[k] for k in ("+ weak motor / sag / calibration / air", "+ hits")]
+        hard = [SCENARIOS[k] for k in STAGE_TESTS[self.stage]]
         r = self.farm.runs([dict(ctl="nn", w=w, delay=DELAY, lag=HEIGHT_LAG, **k) for k in hard])
         crashes = sum(x["crashes"] for x in r)
         missed = sum(128 - x["crashes"] - x["landed"] for x in r)  # up but never landed
@@ -750,34 +763,37 @@ class FromPid(BaseCallback):
         return True
 
 
-def train(steps, path, minutes=None):
+def train(steps, path, minutes=None, stage="normal", start=None):
     """Warm start + curriculum. `path` ends up as the best network seen by KeepBest, not the last one. With `minutes` it stops
-    then, whatever the steps (the curriculum still follows the steps)."""
+    then, whatever the steps (the curriculum still follows the steps). With `start` it continues from that network instead of a
+    copy of the PID, held near it at first."""
     OUT.mkdir(exist_ok=True)
     t0, f = time.time(), farm.Farm(DRONES)
     env = FarmEnv(f)
     device = farm.fastest_device(lambda: new_model(env).policy, N_OBS + N_PRIV, N_ACT, 8192)
     print(f"{f.n} worker processes flying {DRONES} drones, learning on {device}", flush=True)
-    teacher = PilotEnv(256)
-    teacher.s.lag_range, teacher.difficulty = HEIGHT_LAG, 0.5
-    model = new_model(env)  # the copying uses small batches: fastest on the processor
-    warm_start(model, teacher, pid_examples(teacher, 50.0))
-    copy = path.with_name(path.stem + "_pidcopy.zip")
-    model.save(copy)
+    copy = start
+    if not start:
+        teacher = PilotEnv(256)
+        teacher.s.lag_range, teacher.difficulty = HEIGHT_LAG, STAGE_D[stage][1] / 2
+        model = new_model(env)  # the copying uses small batches: fastest on the processor
+        warm_start(model, teacher, pid_examples(teacher, 50.0))
+        copy = path.with_name(path.stem + "_pidcopy.zip")
+        model.save(copy)
     env.anchor = mlp_weights(copy)
     model = FarmPPO.load(copy, env=env, device=device)
     set_exploration(model)
-    names = ("randomised drones", "+ hits")  # the bar to beat
+    names = STAGE_TESTS[stage]  # the bar to beat
     for k, r in zip(names, f.runs([dict(ctl="pid", lag=HEIGHT_LAG, **SCENARIOS[k]) for k in names])):
         print(f"PID, {k}: " + ", ".join(f"{a} {v:.2f}" for a, v in zip(STAGES, r["J"])) + " | "
               + ", ".join(f"{a} {v:.2f}" for a, v in r.items() if np.isscalar(v)), flush=True)
-    kb = KeepBest(EVAL_EVERY, path, f)
+    kb = KeepBest(EVAL_EVERY, path, f, stage)
     kb.model, kb.num_timesteps, kb.next = model, 0, 0
     kb._on_step()  # the copy is the first "best"
     print(f"preparation took {time.time() - t0:.0f} s", flush=True)
     t1 = time.time()
     stop = [StopAt(t1 + 60 * minutes)] if minutes else []
-    model.learn(int(steps), callback=[FromPid(steps), Curriculum(steps), DelayRamp(steps), kb] + stop)
+    model.learn(int(steps), callback=[FromPid(steps), Curriculum(steps, stage), DelayRamp(1 if start else steps), kb] + stop)
     print(f"best saved as {path}; {model.num_timesteps / 1e6:.1f}M steps in {time.time() - t1:.0f} s, "
           f"{model.num_timesteps / (time.time() - t1) / 1e3:.0f}k steps/s with the checks", flush=True)
     f.close()
@@ -806,6 +822,7 @@ def nn_forward(w, x):
 
 SCENARIOS = {
     "randomised drones": dict(randomize=True, d=0.0, hits=False),
+    "normal flying": dict(randomize=True, d=MILD, hits=True),
     "+ weak motor / sag / calibration / air": dict(randomize=True, d=1.0, hits=False),
     "+ hits": dict(randomize=True, d=1.0, hits=True),
 }
@@ -948,14 +965,14 @@ GOALS = (("over", "take-off, past its height", "cm"), ("dip", "take-off, sinking
          ("over90", "worst 10%: past its height", "cm"), ("height90", "worst 10%: height error", "cm"))
 
 
-def accept(path, seeds=(101, 102, 103), n=128):
+def accept(path, seeds=(101, 102, 103), n=128, stage="extreme"):
     """Pass only if, on flights never used in training or for picking the best: no more crashes and missed landings than the
     PID, no stage's formula worse, 10% better on average, and no goal below clearly worse (over 5% and over a margin too small
     to notice)."""
     small = dict(slide=2, drift=1, stop=2, step=1, over=1, dip=1, heading=0.5, touch=0.05, coast=1, tilt=0.2, height=0.5, wobble=2, calm=0.5, power=0.5,
                  over90=1, height90=1)
     w, res = mlp_weights(path), {}
-    jobs = {ctl: [dict(ctl=ctl, n=n, seed=sd, lag=HEIGHT_LAG, **SCENARIOS[k], **kw) for sd in seeds for k in ("randomised drones", "+ hits")]
+    jobs = {ctl: [dict(ctl=ctl, n=n, seed=sd, lag=HEIGHT_LAG, **SCENARIOS[k], **kw) for sd in seeds for k in ("randomised drones", STAGE_TESTS[stage][1])]
             for ctl, kw in (("pid", {}), ("nn", dict(w=w, delay=DELAY)))}
     # it trains on 18 s flights: 2 minutes must not bring out anything new
     long = dict(ctl="nn", n=64, seed=201, w=w, delay=DELAY, lag=HEIGHT_LAG, seconds=130, land_at=120, **SCENARIOS["randomised drones"])
@@ -969,7 +986,7 @@ def accept(path, seeds=(101, 102, 103), n=128):
         res[ctl]["down"] = sum(r["landed"] for r in rs)
         total = n * len(rs)
     p, q = res["pid"], res["nn"]
-    print(f"{pathlib.Path(path).name}: {total} unseen flights each\n{'':30s}{'PID':>8s}{'network':>9s}")
+    print(f"{pathlib.Path(path).name}: {total} unseen flights each, {stage} conditions\n{'':30s}{'PID':>8s}{'network':>9s}")
     print(f"{'crashes':30s}{p['crashes']:8d}{q['crashes']:9d}\n{'landed':30s}{p['down']:8d}{q['down']:9d}")
     worse, better = [], []
     rel = q["J"] / p["J"]
@@ -1015,10 +1032,12 @@ if __name__ == "__main__":
     ap.add_argument("--policy", type=pathlib.Path, required=True)
     ap.add_argument("--steps", type=float, default=4e7)
     ap.add_argument("--minutes", type=float, help="train: stop after this long")
+    ap.add_argument("--stage", choices=list(STAGE_D), default="normal")
+    ap.add_argument("--start", type=pathlib.Path, help="train: continue from this network instead of a copy of the PID")
     a = ap.parse_args()
     if a.cmd == "train":
-        train(a.steps, a.policy, a.minutes)
+        train(a.steps, a.policy, a.minutes, a.stage, a.start)
     elif a.cmd == "accept":
-        raise SystemExit(0 if accept(a.policy) else 1)
+        raise SystemExit(0 if accept(a.policy, stage=a.stage) else 1)
     else:
         export(a.policy)
