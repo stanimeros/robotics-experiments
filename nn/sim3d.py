@@ -376,7 +376,8 @@ class Sim3D(sim.Sim):
             self.surf_rest = np.where(on, left, np.where(off, 0.0, self.surf_rest))                # what stays wrong after
             self.surf_fix = np.where(edge, np.where(self.rng.random(k) < SURF_SHARP, self.rng.uniform(*SURF_FAST, k), self.rng.uniform(*SURF_SLOW, k)), self.surf_fix)
             self.beside_t = np.where(off & (self.rng.random(k) < 0.5), self.rng.uniform(*SURF_BESIDE, k), np.where(on, 0.0, self.beside_t))
-            self.surf_hit = np.where(edge, h, self.surf_hit)
+            # only flying onto it: once the pilot took it down there, leaving must not put it back (p18: half of its crashes)
+            self.surf_hit = np.where(on, h, self.surf_hit)
             self.surf = np.where(on, h, np.where(off, 0.0, self.surf))
             self.surf_t = np.where(on, self.rng.uniform(0.5, 3.0, k), np.where(off, self.rng.exponential(SURF_EVERY, k), self.surf_t))
         self.beside_t -= dt
