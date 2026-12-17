@@ -215,6 +215,7 @@ uint8_t Alt_flag       = 0;
 
 // 速度目標Z
 float Z_dot_ref = 0.0f;
+#define LOST_THRUST    0.97f  // share of hover thrust while landing without a floor reading (it also fades, auto_landing())
 #define LIMIT_SINK_MPS 0.15f  // gentle sink back inside the limits
 #define PILOT_VZ_MPS 0.4f  // climb/sink speed at full up/down button; raise for snappier
 
@@ -847,7 +848,10 @@ uint8_t auto_landing(void) {
         Thrust0 = Thrust0 * 0.9999;
     }
     // The ToF's distance only counts while it is reading (fw 0.6.1 cut the motors at ~3 m on a frozen 16 mm)
-    const bool tof_ok = tof_fresh(300);
+    const bool tof_ok  = tof_fresh(300);
+    static bool was_ok = true;
+    if (tof_ok && !was_ok) Thrust0 = hover_duty(Voltage);  // the floor is back: full thrust to brake with, not the faded one
+    was_ok = tof_ok;
     if (tof_ok && Clearance < 0.15)  // 地面効果で降りなかった場合対策 (Clearance: also lands on top of a bed)
     {
         Thrust0 = Thrust0 * 0.999;
@@ -930,13 +934,17 @@ void rate_control(void) {
             if (Thrust_command / BATTERY_VOLTAGE < Thrust0 * 0.85f) Thrust_command = BATTERY_VOLTAGE * Thrust0 * 0.85f;
 
         } else if (Mode == AUTO_LANDING_MODE) {
-            z_dot_err      = -0.15 - Alt_velocity;
+            // No floor reading: the climb speed is frozen too (v10 flight 8), so no loop on it, just less than hover
+            const bool lost = !tof_fresh(300);
+            if (lost) z_dot_pid.reset();
+            z_dot_err      = lost ? 0.0f : -0.15f - Alt_velocity;
             Thrust_command = Thrust_filtered.update(
                 (Thrust0 + z_dot_pid.update(z_dot_err, Interval_time)) * BATTERY_VOLTAGE, Interval_time);
             // Same clamp as in flight: a jump in the height reading made a huge velocity
             // spike and cut all four motors mid-air (black box flights 10 and 11, 2026-12-15)
             if (Thrust_command / BATTERY_VOLTAGE > Thrust0 * 1.15f) Thrust_command = BATTERY_VOLTAGE * Thrust0 * 1.15f;
             if (Thrust_command / BATTERY_VOLTAGE < Thrust0 * 0.85f) Thrust_command = BATTERY_VOLTAGE * Thrust0 * 0.85f;
+            if (lost) Thrust_command = BATTERY_VOLTAGE * Thrust0 * LOST_THRUST;
         }
 
         // Motor Control

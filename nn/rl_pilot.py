@@ -130,7 +130,7 @@ def e2e_sticks(s, cut=CUT_M):
     s.vz_cmd = np.where(down, -np.clip(0.8 * s.below, *LAND_V), s.vz_cmd)
 
 
-N_PRIV = 40
+N_PRIV = 42
 
 
 def truth(s, c):
@@ -147,7 +147,9 @@ def truth(s, c):
         # the take-off charge (OVER_W) as it stands: still to come, and how far past its height so far. Without these the
         # charge hung on things it could not see (p14 and p15 critics: 63-129 points too hopeful at the peak)
         getattr(s, "over_open", np.zeros(s.n)) * 1.0,
-        np.where(getattr(s, "over_open", np.zeros(s.n, bool)), np.clip(getattr(s, "top", s.z) - s.take_alt, 0, OVER_CAP), 0.0) / OVER_CAP], 1),
+        np.where(getattr(s, "over_open", np.zeros(s.n, bool)), np.clip(getattr(s, "top", s.z) - s.take_alt, 0, OVER_CAP), 0.0) / OVER_CAP,
+        # furniture it would crash into: there or not, and how far above it
+        (s.surf_hit > 0) * 1.0, np.where(s.surf_hit > 0, s.z - s.surf_hit, 1.0)], 1),
         (s.k_mot - 1) * 5, np.eye(4)[ph]], 1), -5, 5).astype(np.float32)
 
 
@@ -159,15 +161,15 @@ STAGES = ("take-off", "hold", "move", "landing")
 # height m      distance from the height to hold             nose    -      heading off / 0.1 rad, or turn rate off / 1 rad/s
 # place  m      distance from the spot to hold               wobble  rad/s  roll + pitch rotation
 # slip   m/s    sideways speed nobody asked for              motors  duty   change of each motor from loop to loop
-PID_ERR = np.array([  # the PID's average error per stage (pid_errors()), nose: at least 2 deg, less is not worth chasing
-    [0.2581, 1, 1, 0.1806, 1, 0.3491, 0.4597, 0.0777],   # (2026-12-17: late climb speed, motors from standstill)
-    [0.2416, 0.0990, 0.1015, 0.1477, 1, 0.3491, 0.4416, 0.0792],
-    [0.2389, 0.0746, 1, 0.1063, 0.0273, 0.3491, 0.4878, 0.0811],
-    [0.2752, 1, 1, 0.1119, 1, 0.3491, 0.4522, 0.0807]], float)
+PID_ERR = np.array([  # the PID's average error per stage (pid_errors()), nose: at least 1.1 deg, less is not worth chasing
+    [0.2594, 1, 1, 0.1830, 1, 0.2, 0.4602, 0.0784],   # (2026-12-17: furniture that can be hit, steps as fw 0.11.2 sees them;
+    [0.2235, 0.0963, 0.0994, 0.1440, 1, 0.2, 0.4488, 0.0802],   # nose was 2 deg: p14-p16 pointed 0.6-1.3 deg off, PID 0.35)
+    [0.2091, 0.0685, 1, 0.1122, 0.0239, 0.2, 0.4750, 0.0794],
+    [0.2688, 1, 1, 0.0949, 1, 0.2, 0.4506, 0.0811]], float)
 WEIGHTS = np.array([  # climb height place slip tilt nose wobble motors
     [0.40, 0.00, 0.00, 0.25, 0.00, 0.10, 0.15, 0.10],   # take-off: rise at the wanted speed, straight up, calmly
     [0.10, 0.30, 0.25, 0.10, 0.00, 0.10, 0.10, 0.05],   # hold: stay at the height and on the spot
-    [0.20, 0.05, 0.00, 0.30, 0.25, 0.10, 0.05, 0.05],   # move: do what the buttons ask, then stop soon (p12: 31 cm, PID 18)
+    [0.15, 0.05, 0.00, 0.45, 0.15, 0.10, 0.05, 0.05],   # move: do what the buttons ask, then stop soon (p16: 28 cm, PID 20)
     [0.30, 0.00, 0.00, 0.15, 0.00, 0.10, 0.10, 0.10]])  # landing: sink at the wanted speed, straight down; plus the touchdown:
 # speed onto the floor / the PID's, squared (0.3 m/s costs little, a fall a lot), charged once for the whole landing. Linear, a
 # fall paid: it reached the floor and its points sooner
@@ -175,8 +177,8 @@ TOUCH_W, TOUCH_PID, LAND_STEPS = 0.25, 0.93, 2700
 # Take-off: how far past its height before the first stick, charged once at the first peak (true height), as the touchdown.
 # Without it p13 went 6.8 cm past (PID 1.3) and its take-off formula still read "better": a second of height error is a
 # small part of a flight. Per OVER_REF past, OVER_W x a take-off's steps (~2 s); straight from 0, capped at OVER_CAP so it
-# stays below a crash (5 cm: 264 points, the cap 528).
-OVER_W, OVER_REF, OVER_CAP, TAKE_STEPS = 0.4, 0.05, 0.10, 660
+# stays below a crash (5 cm: 396 points, the cap 792; until p16 0.4: 3.7 cm past, PID 1.3).
+OVER_W, OVER_REF, OVER_CAP, TAKE_STEPS = 0.6, 0.05, 0.10, 660
 TAKE_MAX_S = 5.0  # s from the motors starting: a take-off takes ~3 (0.8 m, slowing down near it, spin-up included)
 
 

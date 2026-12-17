@@ -63,10 +63,14 @@ BLIND = (0.03, 0.07)
 MAX_LAG_S = 0.5
 VZ_LATE = (0.08, 0.15)  # s, on top of the height's lag, whenever lag_range is set
 # Steps and furniture (self.surfaces = True): the bottom ToF measures to whatever is below, so over a step the height
-# reading jumps although the drone has not moved, until the firmware notices and takes it out (SURF_NOTICE seconds later,
-# up to SURF_LEFT of it wrong). Firmware 0.9.4 only notices changes over 0.25 m, in up to 0.5 s: it must get
-# a quicker check that also catches a stair (~0.17 m) before a network trained on this flies over one.
-SURF_H, SURF_NOTICE, SURF_LEFT, SURF_EVERY = (0.08, 0.6), (0.05, 0.35), 0.1, 4.0
+# reading jumps although the drone has not moved, until the firmware notices and takes it out (up to SURF_LEFT of it wrong).
+# As firmware 0.11.2: a sharp edge over SURF_SMALL at the next reading (SURF_FAST), a sloping one (couch cushion: the rest
+# of them) by the slower check (SURF_SLOW), a smaller one never: the drone follows it.
+# The furniture can be hit (until p16 the drone fell through it): also for a moment after leaving it, half the time, still
+# being next to its edge. v10 flights 6 and 7 fell back onto the couch they had just left.
+SURF_H, SURF_LEFT, SURF_EVERY, SURF_SMALL = (0.08, 0.6), 0.1, 4.0, 0.15
+SURF_SHARP, SURF_FAST, SURF_SLOW = 0.7, (0.02, 0.08), (0.1, 0.5)
+SURF_BESIDE = (0.2, 0.8)  # s beside the edge
 # Floor sensor (PMW3901, firmware flow.cpp): a speed over the floor every FLOW_EVERY loops, FLOW_LATE loops old, scale and
 # noise per drone; blind now and then (v9 flight 2: 10% of the time), below 8 cm and above 2 m.
 FLOW_EVERY, FLOW_LATE, FLOW_SCALE, FLOW_NOISE = 6, (2, 12), (0.85, 1.15), 0.05
@@ -159,7 +163,8 @@ class Sim3D(sim.Sim):
             # surface height below, time to the next edge, error of the height reading: wanted, now, slow copy
             self.surf, self.surf_t, self.surf_fix = np.zeros(n), np.zeros(n), np.zeros(n)
             self.surf_goal, self.surf_rest, self.surf_err, self.surf_slow = (np.zeros(n) for _ in range(4))
-            self.surf_edge = np.zeros(n, bool)
+            self.surf_edge, self.surf_small = np.zeros(n, bool), np.zeros(n, bool)
+            self.surf_hit, self.beside_t = np.zeros(n), np.zeros(n)  # height of what it can hit, time left beside it
             self.hold = PosHold(n)
             self.slope = np.zeros((n, 2))  # roll, pitch of what it stands on (rad)
             self.flow, self.air_xy = np.zeros((n, 2)), np.zeros((n, 2))
@@ -194,7 +199,7 @@ class Sim3D(sim.Sim):
         self.lag[m] = np.round(lag)
         self.lag_v[m] = np.round(lag + (self.rng.uniform(*VZ_LATE, k) * LOOP_HZ if hi > 0 else 0))
         self.hfresh[m] = True
-        for a in (self.surf, self.surf_fix, self.surf_goal, self.surf_rest, self.surf_err, self.surf_slow):
+        for a in (self.surf, self.surf_fix, self.surf_goal, self.surf_rest, self.surf_err, self.surf_slow, self.surf_hit, self.beside_t):
             a[m] = 0
         self.surf_edge[m] = False
         self.surf_t[m] = self.rng.exponential(SURF_EVERY, k)
@@ -366,10 +371,17 @@ class Sim3D(sim.Sim):
             h = np.where(on, np.minimum(self.rng.uniform(*SURF_H, k), self.z - 0.25), self.surf)
             self.surf_goal = np.where(edge, self.surf_rest + np.where(on, -h, h), self.surf_goal)  # the reading jumps
             left = self.rng.uniform(-SURF_LEFT, SURF_LEFT, k) * h
+            self.surf_small = np.where(on, h < SURF_SMALL, self.surf_small)
+            left = np.where(self.surf_small, -h, left)
             self.surf_rest = np.where(on, left, np.where(off, 0.0, self.surf_rest))                # what stays wrong after
-            self.surf_fix = np.where(edge, self.rng.uniform(*SURF_NOTICE, k), self.surf_fix)
+            self.surf_fix = np.where(edge, np.where(self.rng.random(k) < SURF_SHARP, self.rng.uniform(*SURF_FAST, k), self.rng.uniform(*SURF_SLOW, k)), self.surf_fix)
+            self.beside_t = np.where(off & (self.rng.random(k) < 0.5), self.rng.uniform(*SURF_BESIDE, k), np.where(on, 0.0, self.beside_t))
+            self.surf_hit = np.where(edge, h, self.surf_hit)
             self.surf = np.where(on, h, np.where(off, 0.0, self.surf))
             self.surf_t = np.where(on, self.rng.uniform(0.5, 3.0, k), np.where(off, self.rng.exponential(SURF_EVERY, k), self.surf_t))
+        self.beside_t -= dt
+        # going down onto it with the button, or landing, is the pilot's doing: no crash
+        self.surf_hit = np.where(free & (self.stick >= 0) & ((self.surf > 0) | (self.beside_t > 0)), self.surf_hit, 0.0)
         self.surf_goal = np.where(self.surf_fix <= 0, self.surf_rest, self.surf_goal)
         self.surf_err += (self.surf_goal - self.surf_err) * dt / 0.05
         self.surf_slow += (self.surf_err - self.surf_slow) * dt / 0.1
@@ -418,7 +430,7 @@ class Sim3D(sim.Sim):
         self.vz_est_n = self.vz_est + self.rng.normal(0, 0.03, self.n) * kk
         self.v_oc -= 0.0006 * h
         if floor:
-            return landed_hard | (self.z > 2.5)
+            return landed_hard | (self.z > 2.5) | ((self.surf_hit > 0) & (self.z < self.surf_hit + Z_REST))
         return (self.z < 0.03) | (self.z > 2.5)
 
 
