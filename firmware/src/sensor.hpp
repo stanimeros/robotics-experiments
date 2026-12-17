@@ -33,7 +33,6 @@
 #include <MadgwickAHRS.h>
 #include <common.h>
 #include <stdint.h>
-#include "alt_kalman.hpp"
 #include <driver/spi_master.h>
 #include "driver/gpio.h"
 #include "sdkconfig.h"
@@ -92,7 +91,6 @@ extern volatile uint8_t Under_voltage_flag;
 extern volatile uint8_t ToF_bottom_data_ready_flag;
 extern volatile float Az;
 extern volatile float Az_bias;
-extern Alt_kalman EstimatedAltitude;
 extern volatile int16_t RawRangeFront;
 extern volatile int16_t RangeFront;
 extern volatile float Roll_rate_offset, Pitch_rate_offset, Yaw_rate_offset;  // gyro zero, rad/s

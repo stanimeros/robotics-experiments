@@ -12,8 +12,10 @@ Based on [m5stack/M5StampFly](https://github.com/m5stack/M5StampFly) (MIT, origi
 - `src/mission.cpp` (new): the hop mission and failsafes; sticks and the obstacle stop also work while landing.
 - `src/flow.cpp` (new): the PMW3901 floor sensor: speed over the floor.
 - `src/poshold.cpp` (new, 0.10.0): position hold with the sticks centred. Switches itself off for the flight if the drone speeds up instead of stopping.
-- `src/blackbox.cpp` (new): flight recorder (25 Hz, plus one 2 s fast tilt burst per flight), packed and written to flash during the flight (`src/bb_codec.hpp`), pulled over WiFi.
+- `src/blackbox.cpp` (new): flight recorder (25 Hz, plus one 2 s fast tilt burst per flight), packed and written to flash during the flight (`src/bb_codec.hpp`), pulled over the WiFi CLI.
 - `src/sensor.cpp`: the attitude filter gets the real time step (it assumed 400 Hz, so every turn read 16% short).
+- `src/alt_est.hpp` (new, 0.11.3): height and climb speed from [tinyflight](https://github.com/hybridgroup/tinyflight)'s Kalman filter (Apache-2.0), ported line for line. Flying onto furniture moves the floor reference, not the height. `tools/alt_est_check.cpp` runs their tests on the port. Replaces the stock `alt_kalman` and our own furniture checks.
+- `src/wifi_cli.cpp` (new, 0.11.3): black box download and firmware updates over one TCP port (23). No web server.
 - `src/nn_pilot.cpp` (new): the pilot network. Flies when chosen in the app (PID at power-on), otherwise only recorded.
 - Flight behaviour (PID gains are the original ones): see [docs/tuned-pid.md](../docs/tuned-pid.md).
 - `platformio.ini`: platform and libraries pinned. The newest ESP32 platform does not build this code.
@@ -24,7 +26,7 @@ Based on [m5stack/M5StampFly](https://github.com/m5stack/M5StampFly) (MIT, origi
 | **Hop** in the app | Calibrates the gyro first on the ground (about 3.5 s, app shows PREPARING: keep it still, up to 5° tilted is fine; the very first time also flat, to learn what level is. After that every flight that holds its place corrects the level a little), then spins up (about 2.5 s), takes off to 0.60 m, hovers 15 s, lands by itself. Touch any control and it stays up under your control until you land. Land or Kill during PREPARING cancels the takeoff |
 | **Land** | Auto landing (descends about 0.15 m/s) |
 | **Kill** (hold) | Motors off immediately |
-| **Drag pad** / **▲ ▼** while flying | Tilts up to 11.5° toward the drag; ▲ ▼ climb or sink at up to 0.4 m/s and hold where released (max 1.2 m). Flying onto a bed or table, the height is kept (steps over 25 cm). Release = stop and hold the spot (floor sensor). The first stick input turns the hop timer off |
+| **Drag pad** / **▲ ▼** while flying | Tilts up to 11.5° toward the drag; ▲ ▼ climb or sink at up to 0.4 m/s and hold where released (max 1.2 m). Flying onto a bed or table, the height is kept (any step the drone did not climb itself). Release = stop and hold the spot (floor sensor). The first stick input turns the hop timer off |
 | No heartbeat from the app for 0.5 s (app closed, phone locked, out of range) | Auto landing |
 | Something within 0.25 m in front (front ToF, about 10 Hz in flight) | From 2 m in it brakes when it closes in too fast, also when only drifting. From 1.2 m in, forward counts less and less; at 0.35 m it is ignored and it tilts back, harder the closer it gets, to keep 0.25 m free (pulling back yourself is never reduced). Front only: sides and back are unprotected, thin things (cables, chair legs) may be missed |
 | Tilt over 60° | Motors off |
@@ -36,7 +38,7 @@ Takeoff is refused unless the drone is parked, the app is connected, the battery
 
 ## Setup
 - **Flash over USB:** unplug the battery, connect USB-C, then `pio run -t upload` in this folder. The port shows up as `/dev/cu.usbmodem*`.
-- **Flash over WiFi (OTA):** put your WiFi name and password in `src/secrets.h` (gitignored, template in `src/secrets.example.h`) and flash once over USB. After that, with the drone on battery, parked, and the Mac on the same WiFi: `pio run -e ota -t upload`. The app shows "OTA ready at stampfly.local" when it joins the WiFi. macOS may ask to allow incoming connections for Python: allow it.
+- **WiFi CLI (port 23):** put your WiFi name and password in `src/secrets.h` (gitignored, template in `src/secrets.example.h`) and flash once over USB. The app shows "CLI at stampfly.local port 23" when it joins the WiFi. While parked, from the Mac on the same WiFi: `pio run -e ota -t upload` (firmware update, `tools/flash_wifi.py`), `python3 tools/pull_blackbox.py` (flights), or `nc stampfly.local 23` and type `help`. Add `--upload-port <ip>` / `--host <ip>` if `stampfly.local` is not found. No web server.
 - **Restore stock firmware:** see `../firmware-backups/README.md` (kept local).
 - **App:** `cd app && flutter run` on the iPhone. The scan list also has a **Simulated StampFly** for testing the UI without the drone.
 - **Logs for analysis:** the drone records each flight (black box, `src/blackbox.cpp`) whole, and keeps the last ~20 minutes in flash. With it parked and on WiFi, `python3 tools/pull_blackbox.py` on the Mac pulls them into `logs/blackbox/vN/` (one folder per record format) as CSV.

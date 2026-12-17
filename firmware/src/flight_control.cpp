@@ -46,7 +46,7 @@
 #include "button.hpp"
 #include "buzzer.h"
 #include "mission.hpp"
-#include "ota.hpp"
+#include "wifi_cli.hpp"
 #include "blackbox.hpp"
 #include "nn_pilot.hpp"
 
@@ -283,8 +283,8 @@ void init_copter(void) {
     // Initilize Radio control
     rc_init();
 
-    // Firmware updates over WiFi (only if src/secrets.h exists)
-    ota_init();
+    // WiFi CLI: black box download and firmware updates (only if src/secrets.h exists)
+    wifi_cli_init();
 
     // Flight recorder, after BLE and WiFi have taken their memory
     blackbox_init();
@@ -411,7 +411,6 @@ void loop_400Hz(void) {
         Landing_state        = 0;
         Auto_takeoff_counter = 0;
         Thrust_filtered.reset();
-        EstimatedAltitude.reset();
         Duty_fr.reset();
         Duty_fl.reset();
         Duty_rr.reset();

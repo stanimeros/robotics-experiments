@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pull StampFly black box flights over WiFi into logs/blackbox/ and decode them to CSV.
 
-The drone must be on, parked, and on the same WiFi as the Mac (src/secrets.h). It keeps the last
+The drone must be on, parked, and on the same WiFi as the Mac (src/secrets.h); this talks to its WiFi CLI (TCP port 23). It keeps the last
 ~20 minutes of flights in flash, so this works any time later, e.g. after flying outdoors without WiFi.
 Files go to logs/blackbox/vN/flight-NNNN.*, one folder per record format (the drone restarts its flight
 numbers when the format changes). A flight already pulled (same bytes) is skipped; a different flight under a
@@ -23,11 +23,10 @@ Format: firmware/src/blackbox.cpp.
 """
 import argparse
 import csv
-import json
 import pathlib
+import socket
 import struct
 import sys
-import urllib.request
 import zlib
 
 OUT_DIR = pathlib.Path(__file__).resolve().parent.parent / "logs" / "blackbox"
@@ -46,6 +45,52 @@ COLUMNS = ["t", "mode", "link", "undervolt", "roll", "pitch", "yaw", "p", "q", "
            "ax", "ay", "az", "baro_pa", "baro_c", "baro_alt_m", "below_mm", "front_mm", "nn_t", "nn_r", "nn_p", "nn_y",
            "nn_ok", "nn_us", "loop_max_us", "nn_on", "vz",
            "flow_dx", "flow_dy", "flow_roll", "flow_pitch", "flow_vx", "flow_vy", "flow_q", "flow_n", "flow_good", "hold"]
+
+
+class Cli:
+    """The drone's WiFi CLI (firmware/src/wifi_cli.cpp): one command per line; text answers end with "end"."""
+
+    def __init__(self, host: str, port: int = 23, timeout: float = 10):
+        self.sock = socket.create_connection((host, port), timeout=timeout)
+        self.buf = b""
+
+    def line(self) -> str:
+        while b"\n" not in self.buf:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("the drone closed the connection")
+            self.buf += chunk
+        out, self.buf = self.buf.split(b"\n", 1)
+        return out.decode(errors="replace")
+
+    def exact(self, n: int) -> bytes:
+        while len(self.buf) < n:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise ConnectionError("the drone closed the connection")
+            self.buf += chunk
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def send(self, command: str) -> None:
+        self.sock.sendall(command.encode() + b"\n")
+
+    def run(self, command: str) -> list[str]:
+        """Lines of a text answer; raises on "error: ..."."""
+        self.send(command)
+        lines = []
+        while (line := self.line()) != "end":
+            if line.startswith("error:"):
+                raise RuntimeError(line)
+            lines.append(line)
+        return lines
+
+    def get(self, seq: int) -> bytes:
+        self.send(f"bb get {seq}")
+        head = self.line()
+        if not head.startswith("BB "):
+            raise RuntimeError(head)
+        return self.exact(int(head.split()[1]))
 
 
 def unpack(data: bytes) -> tuple[list, int]:
@@ -131,7 +176,7 @@ def decode(raw: bytes, stem: pathlib.Path) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--host", default="stampfly.local")
+    parser.add_argument("--host", default="stampfly.local", help="the drone, or its IP address")
     parser.add_argument("--decode", type=pathlib.Path, help="decode a saved .bin instead of downloading")
     args = parser.parse_args()
 
@@ -139,19 +184,18 @@ def main() -> None:
         print(decode(args.decode.read_bytes(), args.decode.with_suffix("")))
         return
 
-    base = f"http://{args.host}"
     try:
-        with urllib.request.urlopen(base + "/", timeout=10) as r:
-            index = json.load(r)
-    except Exception as e:  # noqa: BLE001 - one message for every way the drone can be unreachable
-        sys.exit(f"cannot reach the drone at {base}: {e}\n(on, parked, same WiFi? 503 means it is flying or busy)")
+        cli = Cli(args.host)
+        fw = cli.run("version")[0]
+        flights = [dict(zip(("seq", "samples", "events", "bytes"), map(int, line.split()[1:]))) for line in cli.run("bb")]
+    except (OSError, RuntimeError) as e:
+        sys.exit(f"cannot reach the drone at {args.host}: {e}\n(on, parked, same WiFi?)")
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    flights = index.get("flights", [])
-    print(f"drone fw {index.get('fw')}, {len(flights)} flights stored")
+    print(f"drone {fw}, {len(flights)} flights stored")
     for fl in sorted(flights, key=lambda f: f["seq"]):
-        with urllib.request.urlopen(f"{base}/flight?seq={fl['seq']}", timeout=60) as r:
-            raw = r.read()
+        cli.sock.settimeout(60)
+        raw = cli.get(fl["seq"])
         if len(raw) != fl["bytes"]:
             print(f"flight {fl['seq']}: short download ({len(raw)} of {fl['bytes']} bytes), skipped")
             continue

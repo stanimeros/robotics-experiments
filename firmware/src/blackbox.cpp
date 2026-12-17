@@ -11,12 +11,12 @@
 // the first roll/pitch/yaw stick move (after 3 s in the air). For fitting the tilt dynamics, which happen
 // in 10-30 ms and fall between the 25 Hz samples. Stored after the events; the header says how many.
 //
-// Download over WiFi while parked (needs src/secrets.h), from the Mac:
+// Download over the WiFi CLI while parked (needs src/secrets.h, see wifi_cli.cpp), from the Mac:
 //   python3 tools/pull_blackbox.py
-//   GET http://stampfly.local/            -> {"fw":..., "flights":[{"seq":3,"samples":...,"events":...,"bytes":...}]}
-//   GET http://stampfly.local/mem         -> RAM and flash: total, free, used by the recorder and flights
-//   GET http://stampfly.local/flow        -> floor sensor, live (x, y: distance moved; ?reset=1 zeroes it)
-//   GET http://stampfly.local/flight?seq=3 -> raw record: header, samples, events, fast burst (format below)
+//   bb            -> "flight <seq> <samples> <events bytes> <bytes>" per saved flight, then "end"
+//   bb get 3      -> "BB <bytes>", then the raw record: header, samples, events, fast burst (format below)
+//   bb erase      -> every saved flight gone (~20 s), numbering from 1 again
+//   mem, flow     -> RAM and flash / floor sensor, live
 #include "blackbox.hpp"
 #include <Arduino.h>
 #include <esp_heap_caps.h>
@@ -30,6 +30,7 @@
 #include "nn_pilot.hpp"
 #include "bb_codec.hpp"
 #include "mission.hpp"
+#include "wifi_cli.hpp"
 #include <esp_rom_crc.h>
 
 #define SAMPLE_DIVIDER 16     // 400 Hz / 16 = 25 Hz
@@ -229,7 +230,7 @@ void blackbox_event(const char *line) {
     portEXIT_CRITICAL(&Ev_mux);
 }
 
-bool blackbox_busy(void) { return Saving || Serving || (Part && Ring && Erased_to < Next_off + REGION_MIN); }
+bool blackbox_busy(void) { return Saving || Serving || wifi_cli_busy() || (Part && Ring && Erased_to < Next_off + REGION_MIN); }
 
 // ---------------------------------------------------------------------------
 // Flash
@@ -423,100 +424,91 @@ static void rec_recover(void) {
 }
 
 // ---------------------------------------------------------------------------
-// WiFi download
+// WiFi CLI commands (wifi_cli.cpp checks that the drone is parked)
 
-#if __has_include("secrets.h")
-#include <WebServer.h>
-#include <WiFi.h>
-
-static WebServer Server(80);
-
-static bool ground_only(void) {
-    if (Mode == PARKING_MODE && !Saving) return true;
-    Server.send(503, "text/plain", "busy: only while parked\n");
-    return false;
+static void cmd_mem(Print &out) {
+    uint32_t used = 0, n = 0;
+    if (Part) for_each_flight([&](uint32_t, const Header &h) { used += round_up(record_bytes(h)), n++; });
+    out.printf("{\"ram_total\":%u,\"ram_free\":%u,\"ram_lowest\":%u,\"ram_largest_block\":%u,\"recorder_bytes\":%u,\"recorder_s\":%u,"
+               "\"storage_total\":%u,\"storage_used\":%u,\"flights\":%u,\"page_write_max_us\":%u}\nend\n",
+               (unsigned)ESP.getHeapSize(), (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(),
+               (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT), (unsigned)(Ring_cap * sizeof(Sample)),
+               (unsigned)(Ring_cap / SAMPLE_HZ), Part ? (unsigned)Part->size : 0, (unsigned)used, (unsigned)n, (unsigned)Page_max_us);
 }
 
 // Floor sensor, live: for checking it by hand with the propellers off
-static void handle_flow(void) {
-    if (!ground_only()) return;
-    if (Server.hasArg("reset")) flow_reset();
-    char b[200];
-    snprintf(b, sizeof(b), "{\"ok\":%d,\"good\":%d,\"q\":%d,\"vx\":%.3f,\"vy\":%.3f,\"x\":%.3f,\"y\":%.3f,\"below\":%d,\"front\":%d,\"loop_us\":%d}\n",
-             (int)Flow_ok, (int)Flow_good, (int)Flow_quality, (float)Flow_vx, (float)Flow_vy, (float)Flow_x, (float)Flow_y,
-             (int)RawRange, (int)Front_mm, (int)Loop_max_us);
-    Server.send(200, "application/json", b);
+static void cmd_flow(Print &out, bool reset) {
+    if (reset) flow_reset();
+    out.printf("{\"ok\":%d,\"good\":%d,\"q\":%d,\"vx\":%.3f,\"vy\":%.3f,\"x\":%.3f,\"y\":%.3f,\"below\":%d,\"front\":%d,\"loop_us\":%d}\nend\n",
+               (int)Flow_ok, (int)Flow_good, (int)Flow_quality, (float)Flow_vx, (float)Flow_vy, (float)Flow_x, (float)Flow_y,
+               (int)RawRange, (int)Front_mm, (int)Loop_max_us);
 }
 
-// Memory and storage, live
-static void handle_mem(void) {
-    if (!ground_only()) return;
-    uint32_t used = 0, n = 0;
-    if (Part) for_each_flight([&](uint32_t, const Header &h) { used += round_up(record_bytes(h)), n++; });
-    char b[320];
-    snprintf(b, sizeof(b),
-             "{\"ram_total\":%u,\"ram_free\":%u,\"ram_lowest\":%u,\"ram_largest_block\":%u,\"recorder_bytes\":%u,\"recorder_s\":%u,"
-             "\"storage_total\":%u,\"storage_used\":%u,\"flights\":%u,\"page_write_max_us\":%u}\n",
-             (unsigned)ESP.getHeapSize(), (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(),
-             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT), (unsigned)(Ring_cap * sizeof(Sample)),
-             (unsigned)(Ring_cap / SAMPLE_HZ), Part ? (unsigned)Part->size : 0, (unsigned)used, (unsigned)n, (unsigned)Page_max_us);
-    Server.send(200, "application/json", b);
-}
-
-static void handle_list(void) {
-    if (!ground_only()) return;
-    String out = String("{\"fw\":\"") + FW_VERSION + "\",\"flights\":[";
-    bool first = true;
+static void cmd_list(Print &out) {
     for_each_flight([&](uint32_t, const Header &h) {
-        out += first ? "" : ",";
-        first = false;
-        out += "{\"seq\":" + String(h.seq) + ",\"samples\":" + String(h.n_samples) +
-               ",\"events\":" + String(h.events_len) + ",\"bytes\":" + String(record_bytes(h)) + "}";
+        out.printf("flight %lu %lu %lu %lu\n", (unsigned long)h.seq, (unsigned long)h.n_samples,
+                   (unsigned long)h.events_len, (unsigned long)record_bytes(h));
     });
-    out += "]}\n";
-    Server.send(200, "application/json", out);
+    out.print("end\n");
 }
 
-static void handle_flight(void) {
-    if (!ground_only()) return;
-    uint32_t seq = Server.arg("seq").toInt(), found = UINT32_MAX;
+static void cmd_get(Print &out, uint32_t seq) {
+    uint32_t found = UINT32_MAX;
     Header hit;
     for_each_flight([&](uint32_t off, const Header &h) {
         if (h.seq == seq) found = off, hit = h;
     });
     if (found == UINT32_MAX) {
-        Server.send(404, "text/plain", "no such flight\n");
+        out.print("error: no such flight\n");
         return;
     }
-    uint32_t total = record_bytes(hit);
-    Server.setContentLength(total);
-    Server.send(200, "application/octet-stream", "");
+    const uint32_t total = record_bytes(hit);
+    out.printf("BB %lu\n", (unsigned long)total);
     static uint8_t buf[2048];
     Serving = true;  // takeoff is refused meanwhile
     for (uint32_t done = 0; done < total && Mode == PARKING_MODE;) {
         uint32_t n = min((uint32_t)sizeof(buf), total - done);
         if (esp_partition_read(Part, found + done, buf, n) != ESP_OK) break;
-        if (Server.client().write(buf, n) != n) break;
+        if (out.write(buf, n) != n) break;
         done += n;
     }
     Serving = false;
 }
 
-static void server_poll(void) {
-    static bool started = false;
-    if (!started && WiFi.status() == WL_CONNECTED) {
-        Server.on("/", handle_list);
-        Server.on("/flight", handle_flight);
-        Server.on("/flow", handle_flow);
-        Server.on("/mem", handle_mem);
-        Server.begin();
-        started = true;
+// Every saved flight gone, numbering from 1 again. Erasing stops both cores ~45 ms per 4 KB: parked only (wifi_cli.cpp)
+static void cmd_erase(Print &out) {
+    Serving = true;  // takeoff is refused meanwhile
+    for (uint32_t off = 0; off < Part->size; off += SECTOR) {
+        esp_partition_erase_range(Part, off, SECTOR);
+        vTaskDelay(2 / portTICK_PERIOD_MS);  // let BLE and WiFi breathe
     }
-    if (started) Server.handleClient();
+    Next_off  = 0;
+    Next_seq  = 1;
+    Erased_to = Part->size < REGION ? Part->size : REGION;  // all blank now
+    Serving   = false;
+    link_log('I', "black box: all flights erased");
+    out.print("erased\nend\n");
 }
-#else
-static void server_poll(void) {}
-#endif
+
+bool blackbox_command(const char *line, Print &out) {
+    if (Saving) {
+        out.print("error: saving a flight, try again in a second\n");
+        return true;
+    }
+    if (!Part && !strncmp(line, "bb", 2)) {
+        out.print("error: no black box partition\n");
+        return true;
+    }
+    unsigned long seq;
+    if (!strcmp(line, "bb")) cmd_list(out);
+    else if (sscanf(line, "bb get %lu", &seq) == 1) cmd_get(out, seq);
+    else if (!strcmp(line, "bb erase")) cmd_erase(out);
+    else if (!strcmp(line, "mem")) cmd_mem(out);
+    else if (!strcmp(line, "flow")) cmd_flow(out, false);
+    else if (!strcmp(line, "flow reset")) cmd_flow(out, true);
+    else return false;
+    return true;
+}
 
 // ---------------------------------------------------------------------------
 
@@ -545,7 +537,7 @@ static void task_blackbox(void *) {
         }
         if (state != IDLE) rec_pump();
         if (state == IDLE) {
-            server_poll();  // only on the ground: WiFi traffic must not starve the BLE link
+            wifi_cli_poll();  // only on the ground: WiFi traffic must not starve the BLE link
             erase_ahead();
         }
         vTaskDelay(20 / portTICK_PERIOD_MS);
