@@ -72,7 +72,8 @@ volatile float Clearance       = 0.0f;  // real distance to whatever is below (m
 // and when the ToF jumps more than the drone can have moved (a bed, a couch, a table edge) the floor reference moves
 // instead of the height. The barometer only counts while the ToF is out. Clearance stays the raw ToF.
 // Replaces our own furniture checks (firmware 0.6-0.11.2) and the stock Alt_kalman.
-static alt_est::Filter Alt_est;
+// ToF 0.05 s late, not tinyflight's 0.2 s: 33 ms timing budget plus the read; 0.11.3 flights showed 0-80 ms
+static alt_est::Filter Alt_est([] { alt_est::Config c; c.RangeDelay = 0.05f; return c; }());
 static float Floor_m = 0.0f;  // ToF on the ground at takeoff: Altitude2 keeps reading like the ToF did
 volatile float Alt_velocity    = 0.0f;
 volatile float Az              = 0.0;
@@ -293,13 +294,14 @@ float sensor_read(void) {
         // Get Altitude (30Hz)
         Az = az_filter.update(-Accel_z_d, sens_interval);
         {
-            static bool was_flying = false;
             const bool flying = Mode == FLIGHT_MODE || Mode == AUTO_LANDING_MODE;
-            if (flying && !was_flying) Alt_est.reset();  // at takeoff, as tinyflight at arming: height zero here
-            was_flying = flying;
+            // Parked: height zero. Carried by hand (tilted 54 deg on 0.11.3) the accel drifted it to -35 m
+            if (!flying) Alt_est.reset();
             // On the ground (liftoff bumps swing the accel): parked, or not yet off the floor
             Alt_est.set_on_ground(!flying || Clearance < Floor_m + 0.03f);
-            Alt_est.predict(-Az * 9.81f, sens_interval);  // NED: down positive (Az: g, up positive, 0 hovering)
+            // Accel lightly smoothed (raw_az_filter, ~50 Hz; tinyflight uses 30 Hz). Not Az: its two 0.1 s filters made the
+            // climb speed 0.2 s late on 0.11.3 flights 2-4, climbing while it read sinking, and the hop overshot to 1 m
+            Alt_est.predict((Accel_z - Accel_z_offset) * 9.81f, sens_interval);  // NED: down positive
         }
 
         if (dcnt > interval) {
