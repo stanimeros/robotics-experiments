@@ -130,7 +130,7 @@ def e2e_sticks(s, cut=CUT_M):
     s.vz_cmd = np.where(down, -np.clip(0.8 * s.below, *LAND_V), s.vz_cmd)
 
 
-N_PRIV = 38
+N_PRIV = 40
 
 
 def truth(s, c):
@@ -143,7 +143,11 @@ def truth(s, c):
         s.surf_err / 0.3, *s.hold.true_err.T / 0.3, *s.air_xy.T / 0.2, s.flow_k * 5 - 5, s.hold.set * 1.0,
         # how far its take-off height still is (0.5-0.8 m per flight): without it the critic could not see the overshoot
         # charge coming (during take-off the height error is 0 and the wanted speed sits at 0.4 until 27 cm), p14 +4 cm
-        np.where(ph == TAKEOFF, s.take_alt - s.z, 0.0) / 0.3], 1),
+        np.where(ph == TAKEOFF, s.take_alt - s.z, 0.0) / 0.3,
+        # the take-off charge (OVER_W) as it stands: still to come, and how far past its height so far. Without these the
+        # charge hung on things it could not see (p14 and p15 critics: 63-129 points too hopeful at the peak)
+        getattr(s, "over_open", np.zeros(s.n)) * 1.0,
+        np.where(getattr(s, "over_open", np.zeros(s.n, bool)), np.clip(getattr(s, "top", s.z) - s.take_alt, 0, OVER_CAP), 0.0) / OVER_CAP], 1),
         (s.k_mot - 1) * 5, np.eye(4)[ph]], 1), -5, 5).astype(np.float32)
 
 
@@ -384,7 +388,7 @@ class PilotEnv(VecEnv):
         self.limit = self.rng.uniform(1.0, EPISODE_S, n)
         self.last_duty = np.zeros((n, 4))
         self.down_t = np.zeros(n)  # s since it landed: the flight ends soon after, sitting there teaches nothing
-        self.top, self.over_open = np.zeros(n), np.ones(n, bool)  # take-off: highest so far, until charged (OVER_W)
+        self.s.top, self.s.over_open = np.zeros(n), np.ones(n, bool)  # take-off: highest so far, until charged (OVER_W)
 
     def _reset(self, m):
         self.s.reset(m)
@@ -394,7 +398,7 @@ class PilotEnv(VecEnv):
         self.s.pilot()
         e2e_sticks(self.s)
         self.c.reset(m, self.s)
-        self.top[m], self.over_open[m] = 0, True
+        self.s.top[m], self.s.over_open[m] = 0, True
 
     def reset(self):
         self._reset(np.ones(self.num_envs, bool))
@@ -429,11 +433,11 @@ class PilotEnv(VecEnv):
         rew = np.where(s.phase == LANDED, LANDED_R, rew) - CRASH * crashed - TOUCH_W * LAND_STEPS * (touch / TOUCH_PID) ** 2
         # take-off past its height: charged at the first peak, or when a stick / step ends the take-off first (as run())
         first = (s.phase == TAKEOFF) | ((s.phase == FLYING) & (s.stick == 0) & (s.surf == 0))
-        self.top = np.where(self.over_open, np.maximum(self.top, s.z), self.top)
-        end = self.over_open & (~first | ((s.phase == FLYING) & (s.vz < 0)) | crashed)
-        over = np.where(end & ~crashed, np.clip(self.top - s.take_alt, 0, OVER_CAP), 0.0)
+        s.top = np.where(s.over_open, np.maximum(s.top, s.z), s.top)
+        end = s.over_open & (~first | ((s.phase == FLYING) & (s.vz < 0)) | crashed)
+        over = np.where(end & ~crashed, np.clip(s.top - s.take_alt, 0, OVER_CAP), 0.0)
         rew = rew - OVER_W * TAKE_STEPS * over / OVER_REF
-        self.over_open &= ~end
+        s.over_open &= ~end
         self.ep_ret += rew
         self.ep_len += 1
         self.down_t = np.where(s.phase == LANDED, self.down_t + DT, 0.0)
